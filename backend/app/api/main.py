@@ -33,6 +33,7 @@ from routers.careers import router as careers_router, migrate as careers_migrate
 from routers.graph import router as graph_router
 from routers.insights import router as insights_router
 from routers.knowledge_engine import router as knowledge_engine_router, migrate as knowledge_engine_migrate
+from routers.notes import router as notes_router, migrate as notes_migrate
 
 
 def _run_migrations():
@@ -331,6 +332,11 @@ try:
 except Exception as e:
     print(f"[migration] careers warning: {e}")
 
+try:
+    notes_migrate()
+except Exception as e:
+    print(f"[migration] notes warning: {e}")
+
 app = FastAPI()
 
 # ---- Read-only middleware for demo user ----
@@ -398,6 +404,7 @@ app.include_router(careers_router, dependencies=_auth)
 app.include_router(graph_router, dependencies=_auth)
 app.include_router(insights_router, dependencies=_auth)
 app.include_router(knowledge_engine_router, dependencies=_auth)
+app.include_router(notes_router, dependencies=_auth)
 
 @app.get("/")
 def root():

@@ -52,7 +52,7 @@
 
     // Generate line path
     const points = data.map((d, i) => {
-      const x = PADDING.left + (i / (data.length - 1)) * plotWidth;
+      const x = PADDING.left + (data.length > 1 ? i / (data.length - 1) : 0.5) * plotWidth;
       const y = PADDING.top + plotHeight - ((d.value - minVal) / range) * plotHeight;
       return { x, y, value: d.value, date: d.date };
     });
@@ -119,15 +119,18 @@
     renderChart(data);
   }
 
+  // 'YYYY-MM-DD' parsed by Date() is UTC midnight; build a local date instead
+  function parseLocalDate(iso) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+    return m ? new Date(+m[1], +m[2] - 1, +m[3]) : new Date(iso);
+  }
+
   /**
    * Fetch welfare index from API
    */
   async function fetchWelfareIndex() {
     try {
-      const response = await fetch('https://api-dashboard-production-fc05.up.railway.app/welfare/index?days=30');
-      if (!response.ok) throw new Error('API error');
-      
-      const data = await response.json();
+      const data = await api.get('/welfare/index', { query: { days: 30 } });
       
       // Transform API response to chart format
       const chartData = [];
@@ -135,11 +138,11 @@
       // Add history (oldest first)
       if (data.history && data.history.length > 0) {
         const sortedHistory = [...data.history].sort((a, b) => 
-          new Date(a.date) - new Date(b.date)
+          parseLocalDate(a.date) - parseLocalDate(b.date)
         );
         sortedHistory.forEach(item => {
           chartData.push({
-            date: new Date(item.date),
+            date: parseLocalDate(item.date),
             value: item.score
           });
         });
@@ -148,7 +151,7 @@
       // Add current day
       if (data.current) {
         chartData.push({
-          date: new Date(data.current.date),
+          date: parseLocalDate(data.current.date),
           value: data.current.score
         });
       }

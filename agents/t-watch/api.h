@@ -16,6 +16,11 @@ bool set_task_occurrence_completed(int occurrences_id, bool completed);
 String get_last_api_error();
 void set_api_base_url(const String &url);
 
+// Auth: log in against /auth/login and cache the bearer token used on every
+// request. Credentials default to the values in secrets.h but can be overridden.
+void set_api_credentials(const String &username, const String &password);
+bool api_login();
+
 // Gym API
 String get_today_gym_session_json(int routine_id = 0);
 bool add_gym_exercise(int routine_exercise_id);

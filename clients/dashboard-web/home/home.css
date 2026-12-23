@@ -41,7 +41,7 @@
 
 .home-health-index .health-index-header h3 {
   margin: 0;
-  font-size: var(--font-md);
+  font-size: var(--font-base);
 }
 
 .home-health-index .health-index-current {
@@ -87,6 +87,10 @@
 
 /* Theme Selector — detached chip floating top-right of the page area */
 
+.tabs {
+  --theme-select-width: 130px; /* shared by the selector and the space reserved in the tab bar */
+}
+
 .theme-selector-container {
   position: absolute;
   top: -2.6rem;          /* sits in the tab-bar row */
@@ -102,8 +106,7 @@
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
   font-weight: 500;
-  width: auto;
-  min-width: 120px;
+  width: var(--theme-select-width);
   padding: 0.3rem 0.55rem;
   font-size: 0.78rem;
   text-align: center;
@@ -112,6 +115,11 @@
 
 .theme-selector-container label {
   display: none;
+}
+
+/* Shrink the tab bar's scroll area so tabs scroll before passing under the floating selector */
+#tab1:checked ~ .tab-labels {
+  margin-right: calc(var(--theme-select-width) + 2rem); /* selector width + its offset from the edge + gap */
 }
 
 /* Trading Chart */
@@ -132,7 +140,7 @@
 
 .trading-chart-header h3 {
   margin: 0;
-  font-size: var(--font-md);
+  font-size: var(--font-base);
 }
 
 .trading-price {
@@ -372,6 +380,9 @@
     position: static;
     justify-self: end;
     margin-bottom: 0.5rem;
+  }
+  #tab1:checked ~ .tab-labels {
+    margin-right: 0;
   }
 }
 

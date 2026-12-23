@@ -62,7 +62,7 @@ def _slot_duration_minutes(start_dt: datetime, end_dt: datetime) -> int:
     return int((end_dt - start_dt).total_seconds() // 60)
 
 
-def _ensure_day_slots(cur, target_day: date, start_hour: int = 5, end_hour: int = 21):
+def _ensure_day_slots(cur, target_day: date, start_hour: int = DAY_START_HOUR, end_hour: int = DAY_END_HOUR):
     for hour in range(start_hour, end_hour + 1):
         start_dt = datetime.combine(target_day, time(hour=hour, minute=0))
         end_dt = start_dt + timedelta(hours=1)
@@ -89,12 +89,21 @@ def _ensure_day_slots(cur, target_day: date, start_hour: int = 5, end_hour: int 
             )
 
 
-def _ensure_no_time_overlap(cur, start_dt: datetime, end_dt: datetime, exclude_item_id: Optional[int] = None):
-    params = [start_dt, end_dt]
-    extra = ""
+def _ensure_no_time_overlap(
+    cur,
+    start_dt: datetime,
+    end_dt: datetime,
+    exclude_item_id: Optional[int] = None,
+    exclude_item_ids: Optional[list] = None,
+):
+    params = [end_dt, start_dt]
+    excluded = [i for i in (exclude_item_ids or []) if i is not None]
     if exclude_item_id is not None:
-        extra = "AND ci.id <> %s"
-        params.append(exclude_item_id)
+        excluded.append(exclude_item_id)
+    extra = ""
+    if excluded:
+        extra = "AND ci.id <> ALL(%s)"
+        params.append(excluded)
 
     cur.execute(
         f"""
@@ -763,7 +772,8 @@ def upsert_slot_item(slot_id: int, payload: dict):
         start_minute = int(payload.get("start_minute") or 0)
         item_id = payload.get("item_id")
         item_id = int(item_id) if item_id is not None else None
-        featured = bool(payload.get("featured", False))
+        # Only touch `featured` when the caller sends it (keeps the star on renames)
+        featured = bool(payload["featured"]) if payload.get("featured") is not None else None
 
         provided_start_time = payload.get("start_time")
         provided_end_time = payload.get("end_time")
@@ -777,7 +787,37 @@ def upsert_slot_item(slot_id: int, payload: dict):
             raise HTTPException(404, "Calendar slot not found")
 
         _, slot_start, slot_end = slot_row
+
+        # Multi-hour events are rendered in every slot they cover; when edited from
+        # a continuation slot, operate on the item's own anchor slot and keep its time.
+        keep_existing_start = None
+        if item_id is not None:
+            cur.execute(
+                """
+                SELECT ci.calendar_slot_id,
+                       COALESCE(ci.start_time, cs.start_time + make_interval(mins => COALESCE(ci.start_minute, 0)))
+                FROM calendar_item ci
+                LEFT JOIN calendar_slot cs ON cs.id = ci.calendar_slot_id
+                WHERE ci.id = %s
+                """,
+                (item_id,),
+            )
+            existing = cur.fetchone()
+            if existing is None:
+                raise HTTPException(404, "Calendar item not found")
+            anchor_slot_id, existing_start = existing
+            if anchor_slot_id is not None and anchor_slot_id != slot_id:
+                cur.execute("SELECT start_time, end_time FROM calendar_slot WHERE id = %s", (anchor_slot_id,))
+                anchor = cur.fetchone()
+                if anchor:
+                    slot_id = anchor_slot_id
+                    slot_start, slot_end = anchor
+                    keep_existing_start = existing_start
+
         slot_duration = _slot_duration_minutes(slot_start, slot_end)
+        if keep_existing_start is not None:
+            rel = int((keep_existing_start - slot_start).total_seconds() // 60)
+            start_minute = min(max(0, rel), slot_duration - 1)
         if start_minute < 0 or start_minute >= slot_duration:
             raise HTTPException(400, f"start_minute must be between 0 and {slot_duration - 1}")
         if duration_minutes <= 0:
@@ -802,6 +842,9 @@ def upsert_slot_item(slot_id: int, payload: dict):
             duration_minutes = int((end_dt - start_dt).total_seconds() // 60)
             rel_minutes = int((start_dt - slot_start).total_seconds() // 60)
             start_minute = max(0, rel_minutes)
+        elif keep_existing_start is not None:
+            start_dt = keep_existing_start
+            end_dt = start_dt + timedelta(minutes=duration_minutes)
         else:
             start_dt = slot_start + timedelta(minutes=start_minute)
             end_dt = start_dt + timedelta(minutes=duration_minutes)
@@ -825,7 +868,7 @@ def upsert_slot_item(slot_id: int, payload: dict):
                     start_minute = %s,
                     start_time = %s,
                     end_time = %s,
-                    featured = %s
+                    featured = COALESCE(%s, featured)
                 WHERE id = %s
                 """,
                 (title, item_kind, duration_minutes, start_minute, start_dt, end_dt, featured, item_id),
@@ -857,7 +900,7 @@ def upsert_slot_item(slot_id: int, payload: dict):
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id
                 """,
-                (slot_id, item_kind, title, next_position, duration_minutes, start_minute, start_dt, end_dt, featured),
+                (slot_id, item_kind, title, next_position, duration_minutes, start_minute, start_dt, end_dt, bool(featured)),
             )
             item_id = cur.fetchone()[0]
 
@@ -885,8 +928,11 @@ def swap_slot_items(payload: dict):
     cur = None
 
     try:
-        from_slot_id = int(payload.get("from_slot_id"))
-        to_slot_id = int(payload.get("to_slot_id"))
+        try:
+            from_slot_id = int(payload.get("from_slot_id"))
+            to_slot_id = int(payload.get("to_slot_id"))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "from_slot_id and to_slot_id are required integers")
 
         if from_slot_id == to_slot_id:
             return {"ok": True, "swapped": False}
@@ -933,10 +979,12 @@ def swap_slot_items(payload: dict):
         from_new = _target_times(from_item, from_slot["start"], to_slot["start"]) if from_item else None
         to_new = _target_times(to_item, to_slot["start"], from_slot["start"]) if to_item else None
 
+        # Both items move at once, so neither may block the other
+        moving_ids = [from_new[0] if from_new else None, to_new[0] if to_new else None]
         if from_new:
-            _ensure_no_time_overlap(cur, from_new[1], from_new[2], exclude_item_id=from_new[0])
+            _ensure_no_time_overlap(cur, from_new[1], from_new[2], exclude_item_ids=moving_ids)
         if to_new:
-            _ensure_no_time_overlap(cur, to_new[1], to_new[2], exclude_item_id=to_new[0])
+            _ensure_no_time_overlap(cur, to_new[1], to_new[2], exclude_item_ids=moving_ids)
 
         if from_new:
             cur.execute(

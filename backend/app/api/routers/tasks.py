@@ -1,8 +1,6 @@
 from fastapi import APIRouter, HTTPException
 import psycopg2
 import os
-from datetime import date, datetime
-
 from routers.tz import local_today, local_now
 
 router = APIRouter(prefix="/tasks", tags=["Tasks"]) 
@@ -18,6 +16,9 @@ def _current_occurrence_by_hour(hour: int) -> str:
 
 @router.get("/today")
 def get_tasks_today():
+    conn = None
+    cur = None
+
     try:
         conn = psycopg2.connect(os.getenv("TASKS_URL"), sslmode="require")
         cur = conn.cursor()
@@ -40,9 +41,6 @@ def get_tasks_today():
 
         rows = cur.fetchall()
 
-        cur.close()
-        conn.close()
-
         return [
             {
                 "occurrences_id": r[0],
@@ -56,8 +54,13 @@ def get_tasks_today():
         ]
 
     except Exception as e:
-        
-        raise
+        raise HTTPException(500, f"Tasks fetch failed: {str(e)}")
+
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()
 
 
 @router.get("/today/current-occurrence")
@@ -165,8 +168,11 @@ def move_task_today(payload: dict):
     conn = None
     cur = None
     
+    if payload.get("occurrences_id") is None:
+        raise HTTPException(400, "occurrences_id is required")
+
     try:
-        occurrences_id = int(payload["occurrences_id"])              
+        occurrences_id = int(payload["occurrences_id"])
         before_id = payload.get("before_id")          
         after_id = payload.get("after_id")
         target_occurrence = payload.get("target_occurrence")
@@ -280,24 +286,46 @@ def move_task_today(payload: dict):
 
 @router.post("/today/checkbox")
 def update_task_today(payload: dict):
+    try:
+        occurrences_id = int(payload["occurrences_id"])
+        completed = bool(payload["completed"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(400, "occurrences_id and completed are required")
 
-    occurrences_id = int(payload["occurrences_id"])
-    completed = bool(payload["completed"])
+    conn = None
+    cur = None
 
-    conn = psycopg2.connect(os.getenv("TASKS_URL"), sslmode="require")
-    cur = conn.cursor()
+    try:
+        conn = psycopg2.connect(os.getenv("TASKS_URL"), sslmode="require")
+        cur = conn.cursor()
 
-    today = local_today()
+        today = local_today()
 
-    cur.execute("""
-        UPDATE task_occurrences
-        SET completed = %s
-        WHERE id = %s
-          AND date = %s;
-    """, (completed, occurrences_id, today))
+        cur.execute("""
+            UPDATE task_occurrences
+            SET completed = %s
+            WHERE id = %s
+              AND date = %s;
+        """, (completed, occurrences_id, today))
 
-    conn.commit()
-    cur.close()
-    conn.close()
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Task occurrence not found for today")
 
-    return {"ok": True}
+        conn.commit()
+        return {"ok": True}
+
+    except HTTPException:
+        if conn:
+            conn.rollback()
+        raise
+
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        raise HTTPException(500, f"Checkbox update failed: {str(e)}")
+
+    finally:
+        if cur:
+            cur.close()
+        if conn:
+            conn.close()

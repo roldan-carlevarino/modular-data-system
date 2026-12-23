@@ -1,6 +1,5 @@
 /* Knowledge Map (tab14) — Obsidian-style Cytoscape graph */
 (() => {
-  const API = "https://api-dashboard-production-fc05.up.railway.app";
 
   // Obsidian-ish palette: soft, slightly desaturated, distinct hues
   const TYPE_COLORS = {
@@ -31,9 +30,27 @@
 
   const $ = (id) => document.getElementById(id);
 
-  // Register fcose extension if available
-  if (typeof cytoscape !== "undefined" && typeof window.cytoscapeFcose !== "undefined") {
-    try { cytoscape.use(window.cytoscapeFcose); } catch (_) {}
+  // Cytoscape + fcose are only needed by this tab, so they're loaded on first open
+  const CYTOSCAPE_SCRIPTS = [
+    "https://unpkg.com/cytoscape@3.30.0/dist/cytoscape.min.js",
+    "https://unpkg.com/layout-base@2.0.1/layout-base.js",
+    "https://unpkg.com/cose-base@2.2.0/cose-base.js",
+    "https://unpkg.com/cytoscape-fcose@2.2.0/cytoscape-fcose.js",
+  ];
+  let cytoscapeReady = null;
+
+  function ensureCytoscape() {
+    if (!cytoscapeReady) {
+      cytoscapeReady = loadScripts(...CYTOSCAPE_SCRIPTS).then(() => {
+        if (typeof window.cytoscapeFcose !== "undefined") {
+          try { cytoscape.use(window.cytoscapeFcose); } catch (_) {}
+        }
+      }).catch((err) => {
+        cytoscapeReady = null;
+        throw err;
+      });
+    }
+    return cytoscapeReady;
   }
 
   function setStatus(msg, isError) {
@@ -117,12 +134,11 @@
           "width":  nodeSize,
           "height": nodeSize,
           "border-width": 0,
-          // Glow via shadow
-          "shadow-blur":    14,
-          "shadow-color":   (ele) => TYPE_COLORS[ele.data("type")] || "#888",
-          "shadow-opacity": 0.55,
-          "shadow-offset-x": 0,
-          "shadow-offset-y": 0,
+          // Glow: Cytoscape has no blurred node shadows, so use a soft halo (underlay)
+          "underlay-color":   (ele) => TYPE_COLORS[ele.data("type")] || "#888",
+          "underlay-opacity": 0.22,
+          "underlay-padding": 5,
+          "underlay-shape":   "ellipse",
           // Label
           "label": "data(label)",
           "color": "#d4d4d8",
@@ -137,7 +153,7 @@
           "text-background-opacity": 0.7,
           "text-background-padding": 2,
           "text-background-shape": "roundrectangle",
-          "transition-property": "shadow-blur, shadow-opacity, background-opacity, text-opacity",
+          "transition-property": "underlay-padding, underlay-opacity, background-opacity, text-opacity",
           "transition-duration": "150ms",
         },
       },
@@ -154,8 +170,8 @@
       {
         selector: "node:active, node.hover",
         style: {
-          "shadow-blur": 24,
-          "shadow-opacity": 0.9,
+          "underlay-padding": 9,
+          "underlay-opacity": 0.4,
           "text-opacity": 1,
           "z-index": 999,
         },
@@ -166,8 +182,8 @@
           "border-width": 2,
           "border-color": "#ffffff",
           "border-opacity": 0.85,
-          "shadow-blur": 28,
-          "shadow-opacity": 1,
+          "underlay-padding": 11,
+          "underlay-opacity": 0.5,
           "text-opacity": 1,
         },
       },
@@ -254,18 +270,18 @@
     const t = node.data("type");
     const color = TYPE_COLORS[t] || "#888";
     const rows = [];
-    if (m.status)       rows.push(`<div class="map-info__row">Status: ${m.status}</div>`);
-    if (m.project_type) rows.push(`<div class="map-info__row">Type: ${m.project_type}</div>`);
-    if (m.subtype)      rows.push(`<div class="map-info__row">Subtype: ${m.subtype}</div>`);
-    if (m.project_name) rows.push(`<div class="map-info__row">Project: ${m.project_name}</div>`);
-    if (m.concept_name) rows.push(`<div class="map-info__row">Concept: ${m.concept_name}</div>`);
+    if (m.status)       rows.push(`<div class="map-info__row">Status: ${escapeHtml(m.status)}</div>`);
+    if (m.project_type) rows.push(`<div class="map-info__row">Type: ${escapeHtml(m.project_type)}</div>`);
+    if (m.subtype)      rows.push(`<div class="map-info__row">Subtype: ${escapeHtml(m.subtype)}</div>`);
+    if (m.project_name) rows.push(`<div class="map-info__row">Project: ${escapeHtml(m.project_name)}</div>`);
+    if (m.concept_name) rows.push(`<div class="map-info__row">Concept: ${escapeHtml(m.concept_name)}</div>`);
     rows.push(`<div class="map-info__row">Connections: ${node.degree()}</div>`);
     el.innerHTML = `
       <button class="map-info__close" id="mapInfoClose" type="button" aria-label="Close">×</button>
       <div class="map-info__title">
         <span>${escapeHtml(node.data("label"))}</span>
       </div>
-      <span class="map-info__type" style="background:${color}22;color:${color};border:1px solid ${color}44">${TYPE_LABELS[t]||t}</span>
+      <span class="map-info__type" style="background:${color}22;color:${color};border:1px solid ${color}44">${escapeHtml(TYPE_LABELS[t] || t)}</span>
       <div style="margin-top:0.55rem">${rows.join("")}</div>
     `;
     el.style.display = "block";
@@ -273,11 +289,6 @@
     if (c) c.onclick = () => { el.style.display = "none"; clearHighlight(); };
   }
 
-  function escapeHtml(s) {
-    return String(s || "").replace(/[&<>"']/g, (c) => ({
-      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-    }[c]));
-  }
 
   function highlightNeighborhood(node) {
     const cy = state.cy;
@@ -360,16 +371,12 @@
   async function load() {
     setStatus("Loading graph…");
     try {
-      const r = await fetch(`${API}/graph`);
-      if (!r.ok) {
-        let msg = `${r.status} ${r.statusText}`;
-        try { const j = await r.json(); if (j.detail) msg = j.detail; } catch (_) {}
-        throw new Error(msg);
-      }
-      state.raw = await r.json();
+      const [graph] = await Promise.all([api.get("/graph"), ensureCytoscape()]);
+      state.raw = graph;
       render();
     } catch (err) {
       console.error("[map] load failed", err);
+      state.loaded = false; // let the next tab open retry
       setStatus(`Error: ${err.message || err}`, true);
     }
   }

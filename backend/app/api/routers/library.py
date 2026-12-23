@@ -9,6 +9,7 @@ Item types
 - competition  : multi-link items (IMC Prosperity, Kaggle, etc.)
                  with a richer status workflow:
                  wishlist | upcoming | active | submitted | done | abandoned
+- website      : bookmarked web resources
 
 Status field accepts any string but the UI exposes:
 - paper/book : wishlist | reading | done | archived
@@ -30,6 +31,7 @@ from xml.etree import ElementTree as ET
 import psycopg2
 import psycopg2.extras
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from starlette.concurrency import run_in_threadpool
 
 from routers.media import _get_b2
 
@@ -152,7 +154,7 @@ def list_items(
                 WHERE ic.item_id = i.id AND ic.collection_id IN (
                     WITH RECURSIVE sub AS (
                         SELECT id FROM lib_collection WHERE id = %s
-                        UNION ALL
+                        UNION
                         SELECT c.id FROM lib_collection c JOIN sub ON c.parent_id = sub.id
                     )
                     SELECT id FROM sub
@@ -386,6 +388,10 @@ def update_item(item_id: int, payload: dict):
             cur.execute(f"UPDATE lib_item SET {', '.join(fields)} WHERE id = %s", params)
             if cur.rowcount == 0:
                 raise HTTPException(404, "Item not found")
+        else:
+            cur.execute("SELECT 1 FROM lib_item WHERE id = %s", (item_id,))
+            if not cur.fetchone():
+                raise HTTPException(404, "Item not found")
 
         if "tags" in payload:
             cur.execute("DELETE FROM lib_tag WHERE item_id = %s", (item_id,))
@@ -578,11 +584,16 @@ def update_collection(cid: int, payload: dict):
             params.append(payload[key])
     if not fields:
         raise HTTPException(400, "No fields to update")
+    if "parent_id" in payload and payload["parent_id"] is not None and str(payload["parent_id"]) == str(cid):
+        raise HTTPException(400, "A collection cannot be its own parent")
     params.append(cid)
     conn = _conn()
     cur = conn.cursor()
     try:
         _ensure_collection_schema(cur)
+        # Commit the DDL on its own so a failing UPDATE can't roll it back
+        # after the once-per-process flag has already been set.
+        conn.commit()
         cur.execute(f"UPDATE lib_collection SET {', '.join(fields)} WHERE id = %s", params)
         if cur.rowcount == 0:
             raise HTTPException(404, "Collection not found")
@@ -772,28 +783,26 @@ def list_tags():
 
 # ---------- PDF storage on B2 ----------
 
-@router.post("/items/{item_id}/file")
-async def upload_file(item_id: int, file: UploadFile = File(...)):
-    """Upload a PDF (or any binary) for the item. Stored under
-    library/{item_id}/{ts}_{name} in the bucket; sets lib_item.file_path."""
+def _store_item_file(item_id: int, content: bytes, filename: Optional[str],
+                     content_type: Optional[str],
+                     fallback_type: str = "application/octet-stream") -> dict:
+    """Upload bytes to B2 under library/{item_id}/{ts}_{name} and point
+    lib_item.file_path at it. Blocking: call via run_in_threadpool from
+    async endpoints."""
     conn = _conn()
     cur = conn.cursor()
     try:
-        cur.execute("SELECT type FROM lib_item WHERE id = %s", (item_id,))
-        row = cur.fetchone()
-        if not row:
+        cur.execute("SELECT 1 FROM lib_item WHERE id = %s", (item_id,))
+        if not cur.fetchone():
             raise HTTPException(404, "Item not found")
 
-        api, bucket = _get_b2()
-        content = await file.read()
-        if not content:
-            raise HTTPException(400, "Empty file")
-        safe = _safe_filename(file.filename)
+        _, bucket = _get_b2()
+        safe = _safe_filename(filename)
         b2_path = f"library/{item_id}/{int(time.time())}_{safe}"
         content_type = (
-            file.content_type
-            or mimetypes.guess_type(file.filename or "")[0]
-            or "application/octet-stream"
+            content_type
+            or mimetypes.guess_type(filename or "")[0]
+            or fallback_type
         )
         bucket.upload_bytes(
             data_bytes=content,
@@ -806,15 +815,29 @@ async def upload_file(item_id: int, file: UploadFile = File(...)):
         )
         conn.commit()
         return {"path": b2_path, "size": len(content), "content_type": content_type}
-    except HTTPException:
+    except Exception:
         conn.rollback()
         raise
-    except Exception as e:
-        conn.rollback()
-        raise HTTPException(500, f"Upload failed: {e}")
     finally:
         cur.close()
         conn.close()
+
+
+@router.post("/items/{item_id}/file")
+async def upload_file(item_id: int, file: UploadFile = File(...)):
+    """Upload a PDF (or any binary) for the item. Stored under
+    library/{item_id}/{ts}_{name} in the bucket; sets lib_item.file_path."""
+    content = await file.read()
+    if not content:
+        raise HTTPException(400, "Empty file")
+    try:
+        return await run_in_threadpool(
+            _store_item_file, item_id, content, file.filename, file.content_type,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, f"Upload failed: {e}")
 
 
 @router.get("/items/{item_id}/file-url")
@@ -859,9 +882,9 @@ def delete_file(item_id: int):
                 _, bucket = _get_b2()
                 file_version = bucket.get_file_info_by_name(file_path)
                 bucket.delete_file_version(file_version.id_, file_path)
-            except Exception:
+            except Exception as e:
                 # Best-effort: if B2 delete fails, still clear DB pointer
-                pass
+                print(f"[library] B2 delete failed for {file_path}: {e}")
         cur.execute(
             "UPDATE lib_item SET file_path = NULL, updated_at = NOW() WHERE id = %s",
             (item_id,),
@@ -911,6 +934,13 @@ def _http_get(url: str, accept: str = "application/json", timeout: int = 8) -> b
         return resp.read()
 
 
+def _normalize_doi(value: str) -> str:
+    """Strip doi: / https://(dx.)doi.org/ prefixes."""
+    return re.sub(
+        r"^(?:https?://(?:dx\.)?doi\.org/|doi:)", "", (value or "").strip(), flags=re.I,
+    ).strip()
+
+
 def _detect_kind(value: str) -> Tuple[str, str]:
     """Returns (kind, normalized_value). kind ∈ {'doi','arxiv','isbn'}."""
     v = (value or "").strip()
@@ -923,7 +953,7 @@ def _detect_kind(value: str) -> Tuple[str, str]:
         return "arxiv", m.group(1)
 
     # DOI: 10.xxxx/yyyy (optionally prefixed with doi: or https://doi.org/)
-    m = re.search(r"(10\.\d{4,9}/[^\s]+)$", v.replace("https://doi.org/", "").replace("doi:", "").strip())
+    m = re.search(r"(10\.\d{4,9}/[^\s]+)$", _normalize_doi(v))
     if m:
         return "doi", m.group(1)
 
@@ -937,16 +967,20 @@ def _detect_kind(value: str) -> Tuple[str, str]:
 
 def _fetch_arxiv(arxiv_id: str) -> dict:
     """Use the public arXiv API (Atom XML)."""
-    url = f"http://export.arxiv.org/api/query?id_list={urllib.parse.quote(arxiv_id)}"
+    url = f"https://export.arxiv.org/api/query?id_list={urllib.parse.quote(arxiv_id)}"
     try:
         body = _http_get(url, accept="application/atom+xml")
     except Exception as e:
         raise HTTPException(502, f"arXiv fetch failed: {e}")
 
     ns = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
-    root = ET.fromstring(body)
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        raise HTTPException(502, "arXiv returned invalid XML")
     entry = root.find("a:entry", ns)
-    if entry is None:
+    # Unknown/malformed ids come back as an entry pointing at /api/errors.
+    if entry is None or "/api/errors" in (entry.findtext("a:id", default="", namespaces=ns) or ""):
         raise HTTPException(404, "arXiv id not found")
 
     title = (entry.findtext("a:title", default="", namespaces=ns) or "").strip()
@@ -1008,7 +1042,7 @@ def _fetch_doi(doi: str) -> dict:
     for a in data.get("author", []) or []:
         given = (a.get("given") or "").strip()
         family = (a.get("family") or "").strip()
-        full = f"{given} {family}".strip() or a.get("name", "").strip()
+        full = f"{given} {family}".strip() or (a.get("name") or "").strip()
         if full:
             authors.append({"name": full, "orcid": a.get("ORCID")})
 
@@ -1199,12 +1233,12 @@ async def import_pdf(
     if not content:
         raise HTTPException(400, "Empty file")
 
-    draft = _draft_from_pdf(content, file.filename or "")
+    draft = await run_in_threadpool(_draft_from_pdf, content, file.filename or "")
 
     if not save:
         return {"draft": draft}
 
-    created = create_item({
+    created = await run_in_threadpool(create_item, {
         "type": draft["type"],
         "title": draft["title"] or "(untitled)",
         "year": draft.get("year"),
@@ -1219,30 +1253,10 @@ async def import_pdf(
 
     # Upload the PDF and point the new item at it.
     try:
-        api, bucket = _get_b2()
-        safe = _safe_filename(file.filename)
-        b2_path = f"library/{item_id}/{int(time.time())}_{safe}"
-        content_type = (
-            file.content_type
-            or mimetypes.guess_type(file.filename or "")[0]
-            or "application/pdf"
+        await run_in_threadpool(
+            _store_item_file, item_id, content, file.filename, file.content_type,
+            "application/pdf",
         )
-        bucket.upload_bytes(
-            data_bytes=content,
-            file_name=b2_path,
-            content_type=content_type,
-        )
-        conn = _conn()
-        cur = conn.cursor()
-        try:
-            cur.execute(
-                "UPDATE lib_item SET file_path = %s, updated_at = NOW() WHERE id = %s",
-                (b2_path, item_id),
-            )
-            conn.commit()
-        finally:
-            cur.close()
-            conn.close()
     except Exception as e:
         # Item was created; surface the upload problem but keep the record.
         raise HTTPException(500, f"Item created ({item_id}) but PDF upload failed: {e}")
@@ -1277,7 +1291,7 @@ def import_metadata(payload: dict):
         if kind == "isbn":
             normalized = re.sub(r"[^\dXx]", "", value)
         elif kind == "doi":
-            normalized = value.replace("https://doi.org/", "").replace("doi:", "").strip()
+            normalized = _normalize_doi(value)
         elif kind == "arxiv":
             normalized = re.sub(r"^arxiv:", "", value, flags=re.I).strip()
     else:

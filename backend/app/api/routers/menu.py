@@ -1,9 +1,8 @@
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
-from typing import Optional, List
+from typing import Optional
 import psycopg2
 import os
-from datetime import date
 
 from routers.tz import local_today
 
@@ -33,6 +32,13 @@ def _get_conn():
 
 WEEKDAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 OCCURRENCE_ORDER = ["morning", "afternoon", "evening"]
+
+
+def _normalize_occurrence(occurrence: str) -> str:
+    value = (occurrence or "").strip().lower()
+    if value not in OCCURRENCE_ORDER:
+        raise HTTPException(status_code=400, detail="Invalid occurrence. Use: morning, afternoon, evening")
+    return value
 
 
 def _order_occurrence(occurrence: str) -> int:
@@ -159,7 +165,8 @@ def create_menu_item(item: MenuItemCreate):
     """Create a new menu item"""
     if item.weekday < 0 or item.weekday > 6:
         raise HTTPException(status_code=400, detail="Weekday must be 0-6")
-    
+    occurrence = _normalize_occurrence(item.occurrence)
+
     conn = _get_conn()
     cur = conn.cursor()
     try:
@@ -169,7 +176,7 @@ def create_menu_item(item: MenuItemCreate):
             ON CONFLICT (weekday, occurrence) DO UPDATE
             SET name = EXCLUDED.name
             RETURNING id
-        """, (item.name, item.occurrence, item.weekday))
+        """, (item.name, occurrence, item.weekday))
         new_id = cur.fetchone()[0]
         conn.commit()
     except Exception as e:
@@ -179,13 +186,15 @@ def create_menu_item(item: MenuItemCreate):
         cur.close()
         conn.close()
     
-    return {"id": new_id, "name": item.name, "occurrence": item.occurrence, "weekday": item.weekday}
+    return {"id": new_id, "name": item.name, "occurrence": occurrence, "weekday": item.weekday}
 
 
 # PUT /menu/{item_id} - Update a menu item
 @router.put("/{item_id}")
 def update_menu_item(item_id: int, item: MenuItemUpdate):
     """Update an existing menu item"""
+    occurrence = _normalize_occurrence(item.occurrence) if item.occurrence is not None else None
+
     conn = _get_conn()
     cur = conn.cursor()
     
@@ -202,9 +211,9 @@ def update_menu_item(item_id: int, item: MenuItemUpdate):
     if item.name is not None:
         updates.append("name = %s")
         values.append(item.name)
-    if item.occurrence is not None:
+    if occurrence is not None:
         updates.append("occurrence = %s")
-        values.append(item.occurrence)
+        values.append(occurrence)
     if item.weekday is not None:
         if item.weekday < 0 or item.weekday > 6:
             cur.close()
@@ -316,8 +325,7 @@ def get_today_tracking():
 @router.post("/tracking/toggle")
 def toggle_meal(occurrence: str):
     """Toggle completion status for a meal occurrence (morning/afternoon/evening)"""
-    if occurrence not in OCCURRENCE_ORDER:
-        raise HTTPException(status_code=400, detail="Invalid occurrence. Use: morning, afternoon, evening")
+    occurrence = _normalize_occurrence(occurrence)
     
     today = local_today()
     

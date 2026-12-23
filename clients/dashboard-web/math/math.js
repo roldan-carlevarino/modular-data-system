@@ -8,7 +8,7 @@
 // =========================================================================
 
 (function () {
-    const API = "https://api-dashboard-production-fc05.up.railway.app";
+    const API = API_BASE;
 
     // ---------- Defaults & persistence ----------
     const DEFAULTS = {
@@ -1834,7 +1834,7 @@
         // Persist (only if there's something to save and not zero-length)
         if (session.attempts.length > 0 && elapsedS > 0) {
             try {
-                await fetch(`${API}/math/session`, {
+                const res = await fetch(`${API}/math/session`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -1843,6 +1843,7 @@
                         attempts: session.attempts,
                     }),
                 });
+                if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
                 weakPreviewCache = null; // refresh weak data with new attempts
                 loadStats();
             } catch (err) {
@@ -1964,15 +1965,16 @@
             const cleanProblem = (r.problem || '').replace(/[?=]/g, '').trim();
             return `
                 <div class="math-mistake">
-                    <code class="math-mistake__q">${cleanProblem} = ${r.correct_answer}</code>
+                    <code class="math-mistake__q">${escapeHtml(cleanProblem)} = ${escapeHtml(r.correct_answer)}</code>
                     <span class="math-mistake__meta">
-                        you said <strong>${r.user_answer ?? '—'}</strong> · ${r.latency_ms} ms
+                        you said <strong>${escapeHtml(r.user_answer ?? '—')}</strong> · ${r.latency_ms} ms
                     </span>
                     <span class="math-mistake__ts" title="${tsLocal}">${timeAgo(r.ts)}</span>
                 </div>`;
         }).join('');
         el.innerHTML = items;
     }
+
 
     function timeAgo(iso) {
         const t = new Date(iso).getTime();

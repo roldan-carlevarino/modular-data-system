@@ -360,17 +360,12 @@ label {
 #tab6:checked ~ .tab-content .c6,
 #tab7:checked ~ .tab-content .c7,
 #tab8:checked ~ .tab-content .c8,
-#tab7:checked ~ .tab-content .c7,
-#tab8:checked ~ .tab-content .c8,
 #tab9:checked ~ .tab-content .c9,
 #tab10:checked ~ .tab-content .c10,
 #tab11:checked ~ .tab-content .c11,
 #tab12:checked ~ .tab-content .c12,
 #tab13:checked ~ .tab-content .c13,
-#tab14:checked ~ .tab-content .c14 {
-  display: block;
-}
-
+#tab14:checked ~ .tab-content .c14,
 #tab15:checked ~ .tab-content .c15 {
   display: block;
 }
@@ -392,7 +387,7 @@ label {
 .no-data, .error {
   padding: var(--spacing-md);
   text-align: center;
-  color: var(--text-muted);
+  color: var(--text-tertiary);
   list-style: none;
 }
 
@@ -401,7 +396,7 @@ label {
 }
 
 .hint {
-  color: var(--text-muted);
+  color: var(--text-tertiary);
   font-size: var(--font-sm);
   font-style: italic;
 }

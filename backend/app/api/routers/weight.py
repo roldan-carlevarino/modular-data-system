@@ -1,4 +1,3 @@
-from datetime import date
 import os
 
 from fastapi import APIRouter, HTTPException
@@ -12,7 +11,7 @@ router: APIRouter = APIRouter(prefix="/weight", tags=["Weight"])
 
 
 class WeightEventPayload(BaseModel):
-    weight: int
+    weight: float
 
 
 def _ensure_weight_table(cur):
@@ -21,9 +20,21 @@ def _ensure_weight_table(cur):
         CREATE TABLE IF NOT EXISTS weight_log (
             id SERIAL PRIMARY KEY,
             date DATE NOT NULL,
-            weight INTEGER NOT NULL,
+            weight NUMERIC(5, 1) NOT NULL,
             created_at TIMESTAMPTZ DEFAULT NOW()
         )
+        """
+    )
+    # Older deployments stored whole kilograms only
+    cur.execute(
+        """
+        DO $$
+        BEGIN
+            IF (SELECT data_type FROM information_schema.columns
+                WHERE table_name = 'weight_log' AND column_name = 'weight') = 'integer' THEN
+                ALTER TABLE weight_log ALTER COLUMN weight TYPE NUMERIC(5, 1);
+            END IF;
+        END $$;
         """
     )
 
@@ -46,14 +57,14 @@ def get_today_weight():
             SELECT weight
             FROM weight_log
             WHERE date = %s
-            ORDER BY date DESC
+            ORDER BY created_at DESC, id DESC
             LIMIT 1
             """,
             (today,),
         )
 
         row = cur.fetchone()
-        current_weight = int(row[0]) if row and row[0] is not None else 0
+        current_weight = float(row[0]) if row and row[0] is not None else 0
 
         return {
             "date": today.isoformat(),
@@ -76,8 +87,9 @@ def add_new_weight(payload: WeightEventPayload):
     cur = None
 
     try:
-        if int(payload.weight) <= 0:
-            raise HTTPException(400, "weight must be > 0")
+        weight = round(float(payload.weight), 1)
+        if not 0 < weight < 1000:
+            raise HTTPException(400, "weight must be between 0 and 1000 kg")
 
         conn = psycopg2.connect(os.getenv("TASKS_URL"), sslmode="require")
         cur = conn.cursor()
@@ -88,7 +100,7 @@ def add_new_weight(payload: WeightEventPayload):
             INSERT INTO weight_log (date, weight)
             VALUES (%s, %s)
             """,
-            (today, int(payload.weight)),
+            (today, weight),
         )
 
         conn.commit()
@@ -96,7 +108,7 @@ def add_new_weight(payload: WeightEventPayload):
         return {
             "status": "success",
             "date": today.isoformat(),
-            "weight": int(payload.weight),
+            "weight": weight,
         }
     except HTTPException:
         if conn:

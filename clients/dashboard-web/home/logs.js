@@ -1,4 +1,3 @@
-const logs_API = 'https://api-dashboard-production-fc05.up.railway.app/logs/'
 
 const HOME_ADVICES = [
   'Prioritize one high-impact task before opening chats.',
@@ -23,8 +22,7 @@ let homeRotatorCurrentIndex = 0;
 
 async function loadLogs() {
   try {
-    const res = await fetch(logs_API);
-    const logs = await res.json();
+    const logs = await api.get('/logs/');
     if (!Array.isArray(logs)) return;
 
     const logsList = document.getElementById('logs');
@@ -34,10 +32,13 @@ async function loadLogs() {
     logs.forEach(log => {
       const li = document.createElement('li');
       li.className = 'log-item';
-      li.innerHTML = `
-        <span class="log-message">${log.message}</span>
-        <span class="log-time">${formatTime(log.timestamp)}</span>
-      `;
+      const msg = document.createElement('span');
+      msg.className = 'log-message';
+      msg.textContent = log.message ?? '';
+      const time = document.createElement('span');
+      time.className = 'log-time';
+      time.textContent = formatTime(log.timestamp);
+      li.append(msg, time);
       logsList.appendChild(li);
     });
     
@@ -154,5 +155,5 @@ if (document.readyState === 'loading') {
   initHomeLogsAndPanels();
 }
 
-// Actualizar cada 30 segundos
-setInterval(loadLogs, 30000);
+// Actualizar cada 30 segundos (en pausa con la pestaña oculta)
+visibleInterval(loadLogs, 30000);

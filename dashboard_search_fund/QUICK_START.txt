@@ -32,7 +32,7 @@ Navega entre las 4 pestañas para explorar. Todos los gráficos son interactivos
 
 ## Requisitos
 
-- Python 3.8+ (verifica: `python --version`)
+- Python 3.9+ (verifica: `python --version`)
 - pip (normalmente viene con Python)
 
 ---

@@ -2,7 +2,7 @@
 (function () {
     'use strict';
 
-    const API = "https://api-dashboard-production-fc05.up.railway.app";
+    const API = API_BASE;
     const $ = (id) => document.getElementById(id);
 
     // ---- Status options per type ----
@@ -27,6 +27,7 @@
         importPdf: null,      // File object when importing from a PDF
         collapsedCollections: new Set(), // collection ids that are collapsed in the tree
         showArchived: false,  // whether archived collections are shown in the tree
+        detailItem: null,     // full item currently shown in the detail pane
     };
 
     // ---- API helpers ----
@@ -328,9 +329,12 @@
                 api(`/library/items/${id}/highlights`),
             ]);
         } catch (e) {
+            if (state.selectedId !== id) return;
             det.innerHTML = `<div class="library__detail-empty">Error: ${escapeHtml(e.message)}</div>`;
             return;
         }
+        if (state.selectedId !== id) return; // another item was selected meanwhile
+        state.detailItem = item;
         const authorsStr = (item.authors || []).map(a => escapeHtml(a.name || a)).join(', ');
         det.innerHTML = `
             <div class="library__detail-head">
@@ -353,7 +357,7 @@
                 </div>
                 ${item.external_id ? `<div class="library__hint">${escapeHtml(item.external_id)}</div>` : ''}
                 ${item.primary_url
-                    ? `<div><a href="${escapeAttr(item.primary_url)}" target="_blank" rel="noopener">Open primary URL ↗</a></div>`
+                    ? `<div><a href="${safeUrl(item.primary_url)}" target="_blank" rel="noopener">Open primary URL ↗</a></div>`
                     : ''}
                 ${(item.start_date || item.due_date)
                     ? `<div>${item.start_date ? `Start: <strong>${item.start_date}</strong>` : ''}${item.start_date && item.due_date ? ' · ' : ''}${item.due_date ? `Due: <strong>${item.due_date}</strong> ${dueBadge(item)}` : ''}</div>`
@@ -371,7 +375,7 @@
                 <ul class="library__links">
                     ${(item.links || []).map(l => `
                         <li>
-                            <a href="${escapeAttr(l.url)}" target="_blank" rel="noopener">${escapeHtml(l.label)}</a>
+                            <a href="${safeUrl(l.url)}" target="_blank" rel="noopener">${escapeHtml(l.label)}</a>
                             <span class="library__link-kind">${escapeHtml(l.kind)}</span>
                             <button class="library__icon-btn library__link-del" data-id="${l.id}" title="Remove">×</button>
                         </li>
@@ -581,7 +585,9 @@
         const modal = $('libModal');
         $('libModalTitle').textContent = id ? 'Edit item' : 'New item';
         if (id) {
-            const it = state.items.find(x => x.id === id);
+            // Fall back to the open detail item: it may be hidden by the current list filters.
+            const it = state.items.find(x => x.id === id)
+                || (state.detailItem && state.detailItem.id === id ? state.detailItem : null);
             if (!it) return;
             setActiveChip('lib-modal-type', it.type);
             refreshStatusOptions(it.type, it.status);
@@ -891,12 +897,6 @@
         else { label = `${days}d`; }
         return `<span class="library__card-due library__card-due--${cls}" title="Due ${it.due_date}">⏳ ${label}</span>`;
     }
-    function escapeHtml(s) {
-        return String(s == null ? '' : s)
-            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-    }
-    function escapeAttr(s) { return escapeHtml(s); }
     function formatTime(iso) {
         if (!iso) return '';
         const d = new Date(iso);

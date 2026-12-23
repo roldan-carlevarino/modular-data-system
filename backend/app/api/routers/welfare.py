@@ -1,11 +1,11 @@
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel
-from typing import Optional, List
-from datetime import date, datetime, timedelta
+from pydantic import BaseModel, Field
+from typing import Optional
+from datetime import date, timedelta
 import psycopg2
 import os
 
-from routers.tz import local_today, local_now
+from routers.tz import LOCAL_TZ_NAME, local_today
 
 router = APIRouter(prefix="/welfare", tags=["Welfare"])
 
@@ -138,14 +138,14 @@ def _calc_mental_score(cur, target_date: date) -> dict:
     
     # Sleep score: optimal is 7-8 hours
     # 7-8h = 100, 6h or 9h = 75, 5h or 10h = 50, etc.
-    if sleep_hours:
+    if sleep_hours is not None:
         sleep_diff = abs(float(sleep_hours) - 7.5)
         sleep_score = max(0, 100 - (sleep_diff * 25))
     else:
         sleep_score = 50  # Default neutral if not logged
     
-    # Stress score: inverted (low stress = high score)
-    stress_score = ((6 - (stress or 3)) / 5) * 100
+    # Stress score: inverted (1 = no stress -> 100, 5 = max stress -> 0)
+    stress_score = ((5 - (stress or 3)) / 4) * 100
     
     # Weighted average (50/50)
     score = (sleep_score * 0.50) + (stress_score * 0.50)
@@ -153,9 +153,9 @@ def _calc_mental_score(cur, target_date: date) -> dict:
     
     return {
         "score": round(score),
-        "raw": f"{sleep_hours or '-'}h / stress {stress or '-'}",
+        "raw": f"{sleep_hours if sleep_hours is not None else '-'}h / stress {stress or '-'}",
         "details": {
-            "sleep_hours": float(sleep_hours) if sleep_hours else None,
+            "sleep_hours": float(sleep_hours) if sleep_hours is not None else None,
             "stress": stress
         }
     }
@@ -163,19 +163,16 @@ def _calc_mental_score(cur, target_date: date) -> dict:
 
 def _calc_study_score(cur, target_date: date) -> dict:
     """Study score: (study_minutes_today / goal) * 100"""
-    # Get study time from pomodoro_log (completed sessions)
-    day_start = datetime.combine(target_date, datetime.min.time())
-    day_end = datetime.combine(target_date, datetime.max.time())
-    
+    # Get study time from pomodoro_log (completed sessions).
+    # start_time is timestamptz, so bucket it by the user's local day.
     cur.execute("""
         SELECT COALESCE(SUM(
             GREATEST(0, EXTRACT(EPOCH FROM (end_time - start_time)) / 60 - 30)
         ), 0)
         FROM pomodoro_log
-        WHERE start_time >= %s
-          AND start_time < %s
+        WHERE (start_time AT TIME ZONE %s)::date = %s
           AND end_time IS NOT NULL
-    """, (day_start, day_end))
+    """, (LOCAL_TZ_NAME, target_date))
     row = cur.fetchone()
     minutes = int(row[0]) if row and row[0] else 0
     
@@ -244,14 +241,17 @@ def get_welfare_index(days: int = Query(default=30, ge=1, le=90)):
         history = []
         for i in range(1, days):
             past_date = today - timedelta(days=i)
+            cur.execute("SAVEPOINT day_sp")
             try:
                 day_data = _calc_daily_index(cur, past_date)
                 history.append({
                     "date": day_data["date"],
                     "score": day_data["score"]
                 })
+                cur.execute("RELEASE SAVEPOINT day_sp")
             except Exception:
-                # Skip days with errors
+                # Skip days with errors without aborting the whole transaction
+                cur.execute("ROLLBACK TO SAVEPOINT day_sp")
                 continue
         
         conn.commit()
@@ -284,8 +284,8 @@ def get_goals():
 # ---------- Mental Health Endpoints ----------
 
 class MentalLogCreate(BaseModel):
-    sleep_hours: Optional[float] = None
-    stress: Optional[int] = None
+    sleep_hours: Optional[float] = Field(default=None, ge=0, le=24)
+    stress: Optional[int] = Field(default=None, ge=1, le=5)
     journal_note: Optional[str] = None
 
 
@@ -313,7 +313,7 @@ def get_mental_today():
         
         return {
             "date": local_today().isoformat(),
-            "sleep_hours": float(row[0]) if row[0] else None,
+            "sleep_hours": float(row[0]) if row[0] is not None else None,
             "stress": row[1],
             "journal_note": row[2]
         }
@@ -367,7 +367,7 @@ def log_mental(payload: MentalLogCreate):
         
         return {
             "date": today.isoformat(),
-            "sleep_hours": float(row[0]) if row[0] else None,
+            "sleep_hours": float(row[0]) if row[0] is not None else None,
             "stress": row[1],
             "journal_note": row[2]
         }
@@ -408,7 +408,7 @@ def get_mental_history(days: int = Query(default=30, ge=1, le=90)):
         return [
             {
                 "date": row[0].isoformat(),
-                "sleep_hours": float(row[1]) if row[1] else None,
+                "sleep_hours": float(row[1]) if row[1] is not None else None,
                 "stress": row[2],
                 "journal_note": row[3]
             }

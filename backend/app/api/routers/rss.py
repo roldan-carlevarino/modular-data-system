@@ -1,11 +1,35 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 import psycopg2
 import os
 
-router = APIRouter(prefix="/rss", tags=["RSS"])  
+router = APIRouter(prefix="/rss", tags=["RSS"])
+
+
+def _score(value) -> float:
+    return float(value) if value is not None else 0.0
+
+
+def _article(row) -> dict:
+    return {
+        "id": row[0],
+        "source_id": row[1],
+        "title": row[2],
+        "link": row[3],
+        "scores": {
+            "ml": _score(row[4]),
+            "markets": _score(row[5]),
+            "quant": _score(row[6]),
+            "politics": _score(row[7]),
+        },
+        "global_rank": row[8],
+        "top_category": row[9],
+        "category_rank": row[10],
+        "created_at": row[11].isoformat() if row[11] else None,
+    }
+
 
 @router.get("/top-global") 
-def get_top_global(limit: int = 10):
+def get_top_global(limit: int = Query(10, ge=1, le=100)):
     conn = psycopg2.connect(os.getenv("TASKS_URL"), sslmode="require")
     cur = conn.cursor()
     
@@ -32,24 +56,7 @@ def get_top_global(limit: int = 10):
         
         rows = cur.fetchall()
         
-        articles = []
-        for row in rows:
-            articles.append({
-                "id": row[0],
-                "source_id": row[1],
-                "title": row[2],
-                "link": row[3],
-                "scores": {
-                    "ml": float(row[4]),
-                    "markets": float(row[5]),
-                    "quant": float(row[6]),
-                    "politics": float(row[7])
-                },
-                "global_rank": row[8],
-                "top_category": row[9],
-                "category_rank": row[10],
-                "created_at": row[11].isoformat() if row[11] else None
-            })
+        articles = [_article(row) for row in rows]
         
         return {
             "total": len(articles),
@@ -63,7 +70,7 @@ def get_top_global(limit: int = 10):
 
 
 @router.get("/top/{category}")  
-def get_top_category(category: str, limit: int = 10):
+def get_top_category(category: str, limit: int = Query(10, ge=1, le=100)):
     valid_categories = ["ml", "markets", "quant", "politics"]
     
     if category not in valid_categories:
@@ -98,24 +105,7 @@ def get_top_category(category: str, limit: int = 10):
         
         rows = cur.fetchall()
         
-        articles = []
-        for row in rows:
-            articles.append({
-                "id": row[0],
-                "source_id": row[1],
-                "title": row[2],
-                "link": row[3],
-                "scores": {
-                    "ml": float(row[4]),
-                    "markets": float(row[5]),
-                    "quant": float(row[6]),
-                    "politics": float(row[7])
-                },
-                "global_rank": row[8],
-                "top_category": row[9],
-                "category_rank": row[10],
-                "created_at": row[11].isoformat() if row[11] else None
-            })
+        articles = [_article(row) for row in rows]
         
         return {
             "category": category,

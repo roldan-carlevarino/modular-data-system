@@ -8,7 +8,7 @@ const knowledgeState = {
 
 let cachedConcepts = []; // global concept cache for ingest preview
 
-const KNOWLEDGE_API_BASE = "https://api-dashboard-production-fc05.up.railway.app";
+const KNOWLEDGE_API_BASE = API_BASE;
 
 // ==================================================================
 // TITLE EXTRACTION
@@ -589,6 +589,14 @@ async function fetchKnowledge() {
     params.append("mode", knowledgeState.mode);
   }
 
+  // Block-type filter checkboxes: empty array = all types; nothing checked = nothing to show.
+  if (blockTypeFilters && blockTypeFilters.querySelector("input[type=checkbox]") &&
+      !blockTypeFilters.querySelector("input:checked")) {
+    viewer.innerHTML = '<div class="knowledge-empty">No block types selected.</div>';
+    return;
+  }
+  knowledgeState.block_types.forEach(t => params.append("block_type", t));
+
   try {
     const res = await fetch(`${KNOWLEDGE_API_BASE}/knowledge/query?${params.toString()}`);
     if (!res.ok) throw new Error(await res.text());
@@ -665,6 +673,13 @@ function extractMermaidCode(text) {
         return text.trim();
     }
     return null;
+}
+
+// Raw text placed inside <textarea>…</textarea> via innerHTML must have & and <
+// escaped, otherwise entities like "&lt;" are decoded (silently altering the
+// content on save) and a literal "</textarea>" would break out of the element.
+function escapeTextareaContent(s) {
+    return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
 }
 
 function wrapMermaidCode(code) {
@@ -802,7 +817,7 @@ function buildDiagramEditor(mermaidCode) {
             </select>
         </div>
         <div class="diagram-panes">
-            <textarea class="diagram-code">${code.replace(/</g, '&lt;')}</textarea>
+            <textarea class="diagram-code">${escapeTextareaContent(code)}</textarea>
             <div class="diagram-preview"></div>
         </div>
     </div>`;
@@ -1283,6 +1298,7 @@ function spreadsheetToText(table) {
 
 // ---- Spreadsheet context menu (right-click → Set dropdown) ----
 let _spreadsheetCtxTarget = null;
+let _spreadsheetCtxDocListener = false;
 
 function initSpreadsheetContextMenu(container) {
     // Remove previous menu if any
@@ -1311,10 +1327,13 @@ function initSpreadsheetContextMenu(container) {
         menu.style.top = Math.min(e.clientY - rect.top, maxTop) + 'px';
     });
 
-    // Hide on click outside
-    document.addEventListener('click', () => {
-        menu.style.display = 'none';
-    }, { capture: true });
+    // Hide on click outside (single document listener shared by all menus)
+    if (!_spreadsheetCtxDocListener) {
+        _spreadsheetCtxDocListener = true;
+        document.addEventListener('click', () => {
+            document.querySelectorAll('.spreadsheet-ctx-menu').forEach(m => { m.style.display = 'none'; });
+        }, { capture: true });
+    }
 
     // Set dropdown
     menu.querySelector('.ctx-set-dropdown').addEventListener('click', () => {
@@ -1378,7 +1397,7 @@ function contentToHtml(text) {
     const code = mermaidMatch[1].trim();
     const id = 'mermaid-view-' + (++_diagramIdCounter);
     // Return a placeholder div; we'll render it async after insertion
-    return `<div class="mermaid-render" data-mermaid-code="${code.replace(/"/g, '&quot;')}">\n<pre class="mermaid-loading">Loading diagram\u2026</pre></div>`;
+    return `<div class="mermaid-render" data-mermaid-code="${code.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}">\n<pre class="mermaid-loading">Loading diagram\u2026</pre></div>`;
   }
 
   // 0b. Protect ```chart blocks before markdown parsing
@@ -1918,7 +1937,8 @@ async function handleEditClick(event) {
         const { notes: _editNotes, body: _editBody } = parseNotes(originalContent);
         const currentType = blockDiv.dataset.blockType || 'definition';
 
-        const BLOCK_TYPES = ['definition','intuition','formula','example','proof','theorem','remark','exercise','summary'];
+        const BLOCK_TYPES = ['definition','intuition','formula','example','warning','code','proof','theorem','remark','exercise','summary'];
+        if (!BLOCK_TYPES.includes(currentType)) BLOCK_TYPES.push(currentType);
         const typeOptions = BLOCK_TYPES.map(t =>
           `<option value="${t}" ${t === currentType ? 'selected' : ''}>${t}</option>`
         ).join('');
@@ -1927,11 +1947,11 @@ async function handleEditClick(event) {
         blockDiv.querySelectorAll('.block-postit').forEach(p => p.remove());
 
         const _notesHtml = _editNotes.map(n =>
-          `<textarea class="postit-note-editor">${n}</textarea>`
+          `<textarea class="postit-note-editor">${escapeTextareaContent(n)}</textarea>`
         ).join('');
         contentDiv.innerHTML = `
           <select class="block-type-editor">${typeOptions}</select>
-          <textarea class="block-editor">${_editBody}</textarea>
+          <textarea class="block-editor">${escapeTextareaContent(_editBody)}</textarea>
           <div class="block-editor-toolbar">
             <label class="btn-upload-img" title="Upload image to B2">
               📎 Upload image
@@ -2310,6 +2330,12 @@ function renderRelTree() {
     blocksByConcept[b.concept_id] ||= [];
     blocksByConcept[b.concept_id].push(b);
   });
+  // Same ordering as moveBlockWithinConcept so indexes match after a reorder.
+  Object.values(blocksByConcept).forEach(list => list.sort((a, b) => {
+    const pa = (a.position == null) ? Number.MAX_SAFE_INTEGER : a.position;
+    const pb = (b.position == null) ? Number.MAX_SAFE_INTEGER : b.position;
+    return pa - pb || a.id - b.id;
+  }));
 
   function makeIndent(isLastArr, addCorner) {
     const indentDiv = document.createElement('div');
@@ -2476,12 +2502,12 @@ function renderRelEditPanel(concept) {
   let parentSelectHtml = `<option value="">— None (root) —</option>`;
   parentOptions.forEach(c => {
     const sel = c.id === concept.parent_concept_id ? 'selected' : '';
-    parentSelectHtml += `<option value="${c.id}" ${sel}>${c.name}</option>`;
+    parentSelectHtml += `<option value="${c.id}" ${sel}>${escapeTextareaContent(c.name)}</option>`;
   });
 
   panel.innerHTML = `
     <div class="rel-edit-title-row">
-      <span id="relEditTitleText" class="rel-edit-title">${concept.name}</span>
+      <span id="relEditTitleText" class="rel-edit-title">${escapeTextareaContent(concept.name)}</span>
       <button id="relEditNameBtn" class="rel-inline-edit-btn" title="Rename">✎</button>
     </div>
     <div class="rel-edit-section">
@@ -2490,7 +2516,7 @@ function renderRelEditPanel(concept) {
     </div>
     <div class="rel-edit-section">
       <div class="rel-edit-section-label">Current Parent</div>
-      <div class="rel-edit-value">${currentParent ? currentParent.name : '— root —'}</div>
+      <div class="rel-edit-value">${currentParent ? escapeTextareaContent(currentParent.name) : '— root —'}</div>
     </div>
     <div class="rel-edit-section">
       <div class="rel-edit-section-label">Change Parent</div>
@@ -2571,7 +2597,7 @@ function renderRelEditPanel(concept) {
       const currentIds = new Set(data.project_ids || []);
       let projectsHtml = relAllProjects.map(p => {
         const checked = currentIds.has(p.id) ? 'checked' : '';
-        return `<label class="rel-checkbox-item"><input type="checkbox" class="rel-concept-proj-cb" value="${p.id}" ${checked}> ${p.name}</label>`;
+        return `<label class="rel-checkbox-item"><input type="checkbox" class="rel-concept-proj-cb" value="${p.id}" ${checked}> ${escapeTextareaContent(p.name)}</label>`;
       }).join('');
       if (!projectsHtml) projectsHtml = '<span style="opacity:0.5;font-size:0.82rem">No projects available</span>';
 
@@ -2611,12 +2637,12 @@ function renderRelBlockEditPanel(block) {
   let dependsHtml = `<option value="">— None —</option>`;
   siblingBlocks.forEach(b => {
     const sel = b.id === block.depends_on_block_id ? 'selected' : '';
-    dependsHtml += `<option value="${b.id}" ${sel}>[${b.block_type}] ${(b.content_preview || '').slice(0, 40)}</option>`;
+    dependsHtml += `<option value="${b.id}" ${sel}>[${b.block_type}] ${escapeTextareaContent((b.content_preview || '').slice(0, 40))}</option>`;
   });
 
   let projectsHtml = relAllProjects.map(p => {
     const checked = (block.project_ids || []).includes(p.id) ? 'checked' : '';
-    return `<label class="rel-checkbox-item"><input type="checkbox" class="rel-proj-cb" value="${p.id}" ${checked}> ${p.name}</label>`;
+    return `<label class="rel-checkbox-item"><input type="checkbox" class="rel-proj-cb" value="${p.id}" ${checked}> ${escapeTextareaContent(p.name)}</label>`;
   }).join('');
   if (!projectsHtml) projectsHtml = '<span style="opacity:0.5;font-size:0.82rem">No projects available</span>';
 
@@ -2624,7 +2650,7 @@ function renderRelBlockEditPanel(block) {
     <div class="rel-edit-title" style="color:#76c3f0;">[${block.block_type}] Block #${block.id}</div>
     <div class="rel-edit-section">
       <div class="rel-edit-section-label">Content preview</div>
-      <div class="rel-edit-value" style="font-style:italic;font-size:0.8rem;opacity:0.7">${block.content_preview || '—'}</div>
+      <div class="rel-edit-value" style="font-style:italic;font-size:0.8rem;opacity:0.7">${escapeTextareaContent(block.content_preview || '—')}</div>
     </div>
     <div class="rel-edit-section">
       <div class="rel-edit-section-label">Depends on block</div>
@@ -3085,8 +3111,14 @@ async function handleDeleteClick(event) {
           rejectBtn.textContent = '✖';
           rejectBtn.disabled = node._state === 'rejected';
 
-          row.appendChild(acceptBtn);
-          row.appendChild(rejectBtn);
+          // Virtual bridge parents have no suggestion entry; they're auto-created
+          // when a child is accepted.
+          if (!node._isVirtual) {
+            row.appendChild(acceptBtn);
+            row.appendChild(rejectBtn);
+          } else {
+            row.title = 'Created automatically when a child suggestion is accepted';
+          }
 
           // Block content detail (toggle on click)
           const detail = document.createElement('div');
@@ -3133,7 +3165,7 @@ async function handleDeleteClick(event) {
   }
 
   async function setSuggestionState(i, state) {
-    if (suggestions[i]._state === state) return;
+    if (!suggestions[i] || suggestions[i]._state === state) return;
     const prev = suggestions[i]._state;
     suggestions[i]._state = state;
 
@@ -3158,7 +3190,7 @@ async function handleDeleteClick(event) {
     const lower = node.name.toLowerCase().trim();
     if (committedByName[lower] !== undefined) return committedByName[lower];
 
-    const parentId = await resolveParentIdByName(node.parent_concept_name, projectId);
+    const parentId = await resolveParentIdByName(node.parent_concept_name ?? node._parentName, projectId);
 
     const cRes = await fetch(`${KNOWLEDGE_API_BASE}/knowledge/concepts/new`, {
       method: 'POST',
@@ -3178,7 +3210,8 @@ async function handleDeleteClick(event) {
           content: node.content,
           block_type: node.block_type || 'definition',
           project_id: projectId,
-          mode: null
+          mode: null,
+          name: extractBlockTitle(node.content)
         })
       });
       if (!bRes.ok) throw new Error(await bRes.text());

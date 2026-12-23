@@ -168,9 +168,9 @@
             $('[data-action="save-block"]', modalEl).disabled = true;
             $('.add-modal__textarea', modalEl).disabled = true;
         } else {
-            const parts = [`<span class="add-modal__pill">Concept · ${conceptName || ('#' + conceptId)}</span>`];
+            const parts = [`<span class="add-modal__pill">Concept · ${escapeHtml(conceptName || ('#' + conceptId))}</span>`];
             if (projectId) parts.push(`<span class="add-modal__pill">Project · #${projectId}</span>`);
-            if (mode) parts.push(`<span class="add-modal__pill">Mode · ${mode}</span>`);
+            if (mode) parts.push(`<span class="add-modal__pill">Mode · ${escapeHtml(mode)}</span>`);
             blockCtx.innerHTML = parts.join('');
             $('[data-action="save-block"]', modalEl).disabled = false;
             $('.add-modal__textarea', modalEl).disabled = false;
@@ -178,7 +178,7 @@
 
         // Concept context: shows parent if we're nested, else "top-level"
         if (conceptId) {
-            conceptCtx.innerHTML = `<span class="add-modal__pill">Parent · ${conceptName || ('#' + conceptId)}</span>`;
+            conceptCtx.innerHTML = `<span class="add-modal__pill">Parent · ${escapeHtml(conceptName || ('#' + conceptId))}</span>`;
         } else {
             conceptCtx.innerHTML = `<span class="add-modal__pill add-modal__pill--muted">Top-level concept</span>`;
         }

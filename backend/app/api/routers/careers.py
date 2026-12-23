@@ -8,6 +8,7 @@ Types: internship | new_grad | research | phd | summer_school | grant
 """
 
 import csv
+import http.client
 import io
 import json
 import os
@@ -16,12 +17,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 import psycopg2
 import psycopg2.extras
 from fastapi import APIRouter, Body, File, HTTPException, Query, UploadFile
+
+from routers.tz import local_today
 
 router = APIRouter(prefix="/careers", tags=["Careers"])
 
@@ -35,6 +38,18 @@ ACTIVE_STATUSES = {"saved", "applied", "oa", "phone", "onsite", "offer"}
 
 def _conn():
     return psycopg2.connect(os.getenv("TASKS_URL"), sslmode="require")
+
+
+def _int_or_400(val, field: str) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        raise HTTPException(400, f"{field} must be an integer")
+
+
+def _check_status(status) -> None:
+    if status not in VALID_STATUSES:
+        raise HTTPException(400, f"status must be one of {VALID_STATUSES}")
 
 
 def _parse_date(val, field: str) -> Optional[date]:
@@ -186,6 +201,7 @@ def create_application(payload: dict):
     if type_ not in VALID_TYPES:
         raise HTTPException(400, f"type must be one of {sorted(VALID_TYPES)}")
     status = (payload.get("status") or "saved").strip()
+    _check_status(status)
 
     conn = _conn()
     cur = conn.cursor()
@@ -554,6 +570,9 @@ async def import_linkedin_csv(file: UploadFile = File(...)):
     cur = conn.cursor()
     try:
         for row in reader:
+            # A failed row must not abort the whole transaction (which would
+            # silently discard every earlier row on commit).
+            cur.execute("SAVEPOINT li_row")
             try:
                 first = (row.get("First Name") or "").strip()
                 last = (row.get("Last Name") or "").strip()
@@ -613,7 +632,9 @@ async def import_linkedin_csv(file: UploadFile = File(...)):
                         ),
                     )
                     inserted += 1
+                cur.execute("RELEASE SAVEPOINT li_row")
             except Exception as e:  # noqa: BLE001
+                cur.execute("ROLLBACK TO SAVEPOINT li_row")
                 errors.append(f"{row.get('First Name','')} {row.get('Last Name','')}: {e}")
                 skipped += 1
         conn.commit()
@@ -912,6 +933,10 @@ def _ensure_agent_schema(cur):
         )
     """)
     cur.execute("CREATE INDEX IF NOT EXISTS career_discover_job_status_idx ON career_discover_job(status)")
+    # Commit before flagging so an endpoint that later rolls back (e.g. a 404)
+    # can't undo the DDL while the flag says it's done. Every caller runs this
+    # right after opening the cursor, so nothing else is committed early.
+    cur.connection.commit()
     _AGENT_SCHEMA_READY = True
 
 
@@ -1250,6 +1275,8 @@ def create_source(payload: dict = Body(...)):
     # Aggregators (remotive/remoteok/arbeitnow) don't need a board slug.
     if kind in {"greenhouse", "lever", "ashby", "smartrecruiters", "site"} and not slug:
         raise HTTPException(400, f"{kind} requires a board slug (the company token)")
+    if kind == "site" and not _is_http_url(slug):
+        raise HTTPException(400, "site sources need an http(s) URL as slug")
     filters = payload.get("filters") or {}
     if not isinstance(filters, dict):
         raise HTTPException(400, "filters must be an object")
@@ -1330,7 +1357,23 @@ def delete_source(sid: int):
 
 # ---------- Market fetchers (public job-board APIs, stdlib only) ----------
 
+def _is_http_url(url: str) -> bool:
+    try:
+        pu = urllib.parse.urlparse(url or "")
+    except ValueError:
+        return False
+    return pu.scheme in ("http", "https") and bool(pu.netloc)
+
+
+def _require_http_url(url: str) -> None:
+    """urllib also opens file:// / ftp:// URLs; only allow web fetches (SSRF guard
+    for user/LLM-supplied 'site' URLs). ValueError is caught by every caller."""
+    if not _is_http_url(url):
+        raise ValueError(f"refusing non-http(s) URL: {url!r}")
+
+
 def _http_get_json(url: str, timeout: int = 25, ua: str = None):
+    _require_http_url(url)
     req = urllib.request.Request(url, headers={
         "User-Agent": ua or "modular-data-careers/1.0",
         "Accept": "application/json",
@@ -1350,6 +1393,7 @@ def _strip_html(text: str) -> str:
 
 
 def _http_get_text(url: str, timeout: int = 20, ua: str = None) -> str:
+    _require_http_url(url)
     req = urllib.request.Request(url, headers={
         "User-Agent": ua or "Mozilla/5.0 (compatible; modular-data-careers/1.0)",
         "Accept": "text/html,application/xhtml+xml",
@@ -1386,7 +1430,7 @@ def _parse_ts(val):
     if isinstance(val, (int, float)):
         ts = val / 1000 if val > 1e11 else val
         try:
-            return datetime.utcfromtimestamp(ts)
+            return datetime.fromtimestamp(ts, timezone.utc).replace(tzinfo=None)
         except (OverflowError, OSError, ValueError):
             return None
     s = str(val).strip()
@@ -1687,7 +1731,10 @@ def _fetch_source(source: dict) -> list:
                     "posted_at": None,
                     "raw": {},
                 })
-    except (urllib.error.URLError, urllib.error.HTTPError, ValueError, KeyError, TypeError):
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError,
+            AttributeError):
+        # OSError covers URLError/HTTPError and socket timeouts; AttributeError
+        # covers unexpected payload shapes (e.g. a list where a dict was expected).
         return []
     # Drop malformed entries (need a title + external_id)
     return [o for o in out if o.get("title") and o.get("external_id")]
@@ -2080,6 +2127,9 @@ def fetch_opportunities(payload: dict = Body(default={})):
                           f" / {res.get('duplicates', 0)} dup"
                           f" / {res.get('off_location', 0)} off-loc")
             except Exception as e:  # noqa: BLE001
+                # Drop this source's partial writes (earlier sources are already
+                # committed) so the status UPDATE below doesn't hit an aborted tx.
+                conn.rollback()
                 res = {"fetched": 0, "inserted": 0}
                 status = f"error: {e}"
             cur.execute(
@@ -2388,6 +2438,7 @@ def worker_score_result(payload: dict = Body(...)):
     job_id = payload.get("job_id")
     if job_id is None:
         raise HTTPException(400, "job_id is required")
+    job_id = _int_or_400(job_id, "job_id")
     try:
         score = int(payload.get("fit_score"))
     except (TypeError, ValueError):
@@ -2444,6 +2495,7 @@ def worker_score_fail(payload: dict = Body(...)):
     error = (payload.get("error") or "unknown error")[:1000]
     if job_id is None:
         raise HTTPException(400, "job_id is required")
+    job_id = _int_or_400(job_id, "job_id")
     conn = _conn()
     cur = conn.cursor()
     try:
@@ -2585,6 +2637,7 @@ def worker_discover_result(payload: dict = Body(...)):
     job_id = payload.get("job_id")
     if job_id is None:
         raise HTTPException(400, "job_id is required")
+    job_id = _int_or_400(job_id, "job_id")
     companies = payload.get("companies") or []
     queries = payload.get("queries") or []
     sites = payload.get("sites") or []
@@ -2629,6 +2682,7 @@ def worker_discover_fail(payload: dict = Body(...)):
     error = (payload.get("error") or "unknown error")[:1000]
     if job_id is None:
         raise HTTPException(400, "job_id is required")
+    job_id = _int_or_400(job_id, "job_id")
     conn = _conn()
     cur = conn.cursor()
     try:
@@ -2663,6 +2717,8 @@ def get_application(app_id: int):
 def update_application(app_id: int, payload: dict):
     fields, params = [], []
 
+    if "status" in payload:
+        _check_status(payload["status"])
     for key in ("company", "role", "location", "status", "source",
                 "salary", "url", "notes"):
         if key in payload:
@@ -2693,7 +2749,8 @@ def update_application(app_id: int, payload: dict):
 
     # Auto-stamp applied_at when transitioning to 'applied' if not provided
     if payload.get("status") == "applied" and "applied_at" not in payload:
-        fields.append("applied_at = COALESCE(applied_at, CURRENT_DATE)")
+        fields.append("applied_at = COALESCE(applied_at, %s)")
+        params.append(local_today())
 
     if not fields:
         raise HTTPException(400, "No fields to update")
@@ -2766,6 +2823,7 @@ def reorder(payload: dict):
                 raise HTTPException(400, "Each item needs id and sort_order")
             status = it.get("status")
             if status:
+                _check_status(status)
                 cur.execute("SELECT status FROM career_application WHERE id = %s", (aid,))
                 row = cur.fetchone()
                 prev_status = row[0] if row else None
@@ -2776,11 +2834,11 @@ def reorder(payload: dict):
                         sort_order = %s,
                         applied_at = CASE
                             WHEN %s = 'applied' AND applied_at IS NULL
-                                THEN CURRENT_DATE ELSE applied_at
+                                THEN %s ELSE applied_at
                         END,
                         updated_at = NOW()
                     WHERE id = %s
-                """, (status, so, status, aid))
+                """, (status, so, status, local_today(), aid))
                 if status != prev_status:
                     _insert_status_event(cur, aid, status, prev_status)
             else:
@@ -2901,9 +2959,9 @@ def stats_summary():
         cur.execute("""
             SELECT COUNT(*) AS n FROM career_application
             WHERE deadline IS NOT NULL
-              AND deadline >= CURRENT_DATE
-              AND deadline <= CURRENT_DATE + INTERVAL '14 days'
-        """)
+              AND deadline >= %s
+              AND deadline <= %s
+        """, (local_today(), local_today() + timedelta(days=14)))
         upcoming_deadlines = cur.fetchone()["n"]
     finally:
         cur.close()
@@ -3091,12 +3149,12 @@ def intel_widgets(deadline_days: int = Query(14, ge=1, le=90),
             SELECT id, company, role, status, type, deadline
             FROM career_application
             WHERE deadline IS NOT NULL
-              AND deadline >= CURRENT_DATE
-              AND deadline <= CURRENT_DATE + (%s || ' days')::interval
+              AND deadline >= %s
+              AND deadline <= %s
               AND status IN ('saved','applied','oa','phone','onsite','offer')
             ORDER BY deadline ASC
             LIMIT 20
-        """, (deadline_days,))
+        """, (local_today(), local_today() + timedelta(days=deadline_days)))
         deadlines = [{
             "id": r["id"], "company": r["company"], "role": r["role"],
             "status": r["status"], "type": r["type"],

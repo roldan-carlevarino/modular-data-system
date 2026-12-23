@@ -4,9 +4,6 @@
 const weatherHourEl = document.querySelector('.weather-hour');
 const weatherTempEl = document.querySelector('.weather-temp');
 const weatherDescriptionEl = document.querySelector('.weather-description');
-const scheduleDateEl = document.getElementById('scheduleDate');
-
-const dateOptions = { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' };
 
 function updateClockAndDate() {
   const now = new Date();
@@ -25,10 +22,6 @@ function updateClockAndDate() {
       hour12: false
     });
     weatherHourEl.textContent = `${weatherDate} · ${weatherTime}`;
-  }
-
-  if (scheduleDateEl) {
-    scheduleDateEl.textContent = now.toLocaleDateString('en-US', dateOptions);
   }
 }
 
@@ -84,8 +77,8 @@ async function loadWeather() {
 
 updateClockAndDate();
 loadWeather();
-setInterval(loadWeather, 600000);
-setInterval(updateClockAndDate, 30000);
+visibleInterval(loadWeather, 600000, { refreshOnVisible: false });
+visibleInterval(updateClockAndDate, 30000);
 
 
 /* LOGS */

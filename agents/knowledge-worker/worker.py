@@ -252,6 +252,18 @@ def make_session(token):
     return s
 
 
+def _relogin(holder):
+    """Refresh the bearer token in-place. A failed re-login (e.g. backend briefly
+    down) must not kill the worker loop, so errors are logged and retried later."""
+    try:
+        holder["session"] = make_session(login())
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"[auth] re-login failed, retrying later: {e}")
+        time.sleep(POLL_INTERVAL)
+        return False
+
+
 def process_one(session):
     """Claim and process a single job. Returns True if a job was handled."""
     job = claim(session)
@@ -779,7 +791,8 @@ def careers_orchestrate(session):
     new openings from every source, and queue anything unscored. The per-job LLM
     work (discovery proposals + fit scoring) is then handled by the normal loop."""
     try:
-        session.post(f"{API_BASE}/careers/discover", json={}, timeout=30)
+        r = session.post(f"{API_BASE}/careers/discover", json={}, timeout=30)
+        r.raise_for_status()
     except Exception as e:  # noqa: BLE001
         print(f"[careers] discover enqueue failed: {e}")
     try:
@@ -801,8 +814,7 @@ def careers_orchestrate(session):
 def main():
     print(f"knowledge-worker starting: api={API_BASE} model={OLLAMA_MODEL} "
           f"embed={EMBED_MODEL} worker_id={WORKER_ID}")
-    token = login()
-    session = make_session(token)
+    session = make_session(login())
     # Mutable holder so the voice thread always sees the current session even
     # after a token refresh (which replaces the session object).
     holder = {"session": session}
@@ -842,8 +854,7 @@ def main():
                     careers_orchestrate(holder["session"])
                 except requests.HTTPError as e:
                     if e.response is not None and e.response.status_code == 401:
-                        token = login()
-                        holder["session"] = make_session(token)
+                        _relogin(holder)
                     else:
                         print(f"[careers] orchestrate HTTP error: {e}")
                 except Exception as e:  # noqa: BLE001
@@ -864,8 +875,7 @@ def main():
             except requests.HTTPError as e:
                 if e.response is not None and e.response.status_code == 401:
                     print("[auth] token expired, re-logging in")
-                    token = login()
-                    holder["session"] = make_session(token)
+                    _relogin(holder)
                     continue
                 print(f"[error] HTTP: {e}")
                 handled = False

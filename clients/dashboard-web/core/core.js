@@ -1,7 +1,7 @@
-// Guardar el tab activo cuando se selecciona
-document.querySelectorAll('.tab-labels label').forEach((label, idx) => {
-    label.addEventListener('click', function () {
-        localStorage.setItem('activeTab', idx);
+// Guardar el tab activo cuando se selecciona (also covers keyboard navigation of the radios)
+document.querySelectorAll('.tabs > input[type="radio"]').forEach((radio, idx) => {
+    radio.addEventListener('change', function () {
+        if (radio.checked) localStorage.setItem('activeTab', idx);
     });
 });
 
@@ -10,7 +10,7 @@ window.addEventListener('DOMContentLoaded', function () {
     const activeTabIdx = localStorage.getItem('activeTab');
     if (activeTabIdx !== null) {
         // Marcar el input radio correspondiente como checked
-        const radios = document.querySelectorAll('.tabs input[type="radio"]');
+        const radios = document.querySelectorAll('.tabs > input[type="radio"]');
         if (radios[activeTabIdx]) {
             radios[activeTabIdx].checked = true;
         }

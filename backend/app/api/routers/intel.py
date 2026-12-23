@@ -257,14 +257,13 @@ def create_concept(payload: dict):
         conn = psycopg2.connect(os.getenv("TASKS_URL"), sslmode="require")
         cur = conn.cursor()
 
-        name = payload.get("name")
+        name = (payload.get("name") or "").strip()
         parent_concept_id = payload.get("parent_concept_id")
         project_id = payload.get("project_id")
 
         if not name:
             raise HTTPException(400, "Name is required")
-        
-        print("name:", name, "parent_concept_id:", parent_concept_id, "project_id:", project_id)
+
         cur.execute("""
             INSERT INTO knowledge_concepts (name, parent_concept_id)
             VALUES (%s, %s)
@@ -792,7 +791,7 @@ def delete_block(block_id: int):
 # ── INGEST ────────────────────────────────────────────────────────────────────
 
 @router.post("/ingest")
-async def ingest_document(
+def ingest_document(
     file: Optional[UploadFile] = File(None),
     project_id: Optional[int] = Form(None),
     instructions: Optional[str] = Form(None),
@@ -804,6 +803,9 @@ async def ingest_document(
     and ask an LLM to suggest new concepts + blocks.
     Returns a list of suggestions:
       [{concept, block_type, content, parent_concept_name}]
+
+    Sync on purpose: PDF parsing and the OpenAI call are blocking, so FastAPI
+    runs this in its threadpool instead of stalling the event loop.
     """
     import pdfplumber
     import docx as docxlib
@@ -818,8 +820,10 @@ async def ingest_document(
     # 1. Extract text (or use instructions as direct query when no file is provided)
     text = ""
     if file is not None:
-        suffix = os.path.splitext(file.filename)[1].lower()
-        content_bytes = await file.read()
+        suffix = os.path.splitext(file.filename or "")[1].lower()
+        if suffix not in (".pdf", ".docx"):
+            raise HTTPException(400, "Only PDF and DOCX are supported")
+        content_bytes = file.file.read()
 
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             tmp.write(content_bytes)
@@ -908,16 +912,21 @@ async def ingest_document(
         )
 
     # 4. Call LLM
-    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user",   "content": user_prompt},
-        ],
-        temperature=0.3,
-        response_format={"type": "json_object"},
-    )
+    if not os.getenv("OPENAI_API_KEY"):
+        raise HTTPException(503, "OPENAI_API_KEY is not configured")
+    try:
+        client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"), timeout=120)
+        response = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user",   "content": user_prompt},
+            ],
+            temperature=0.3,
+            response_format={"type": "json_object"},
+        )
+    except Exception as e:
+        raise HTTPException(502, f"LLM request failed: {e}")
 
     raw = response.choices[0].message.content
     try:

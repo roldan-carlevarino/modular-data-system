@@ -522,8 +522,8 @@
 /* ─── Project attachments (Excel sheets) ──────────────────────── */
 .project-attachments-btn {
   background: transparent;
-  border: 1px solid var(--border, #2a3340);
-  color: var(--text, #e6edf3);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
   border-radius: 6px;
   width: 26px;
   height: 24px;
@@ -540,16 +540,16 @@
 }
 .project-attachments-btn:hover {
   opacity: 1;
-  background: rgba(125, 165, 220, 0.15);
-  border-color: var(--accent, #7da5dc);
+  background: var(--accent-light);
+  border-color: var(--accent-primary);
 }
 
 /* Archive / restore project buttons */
 .project-archive-btn,
 .project-restore-btn {
   background: transparent;
-  border: 1px solid var(--border, #2a3340);
-  color: var(--text, #e6edf3);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
   border-radius: 6px;
   width: 26px;
   height: 24px;
@@ -567,8 +567,8 @@
 .project-archive-btn:hover,
 .project-restore-btn:hover {
   opacity: 1;
-  background: rgba(125, 165, 220, 0.15);
-  border-color: var(--accent, #7da5dc);
+  background: var(--accent-light);
+  border-color: var(--accent-primary);
 }
 
 #archivedProjects {

@@ -1,7 +1,3 @@
-const WEIGHT_API_BASE = "https://api-dashboard-production-fc05.up.railway.app";
-const WEIGHT_TODAY_API = `${WEIGHT_API_BASE}/weight/today`;
-const WEIGHT_NEW_API = `${WEIGHT_API_BASE}/weight/new`;
-
 let weightIsUpdating = false;
 
 function setWeightStatus(message, isError = false) {
@@ -22,12 +18,7 @@ function setWeightValue(weightKg) {
 
 async function loadTodayWeight() {
   try {
-    const response = await fetch(WEIGHT_TODAY_API);
-    if (!response.ok) {
-      throw new Error(`Failed to load weight (${response.status})`);
-    }
-
-    const data = await response.json();
+    const data = await api.get("/weight/today");
     setWeightValue(data.weight);
     setWeightStatus("");
   } catch (error) {
@@ -43,16 +34,7 @@ async function saveTodayWeight(weightKg) {
   setWeightStatus("Saving...");
 
   try {
-    const response = await fetch(WEIGHT_NEW_API, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ weight: weightKg }),
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(errorText || `Failed to save weight (${response.status})`);
-    }
+    await api.post("/weight/new", { weight: weightKg });
 
     setWeightValue(weightKg);
     setWeightStatus("Weight saved");
@@ -75,7 +57,7 @@ document.addEventListener("DOMContentLoaded", () => {
         setWeightStatus("Enter a valid weight", true);
         return;
       }
-      saveTodayWeight(Math.round(value));
+      saveTodayWeight(Math.round(value * 10) / 10);
     };
 
     saveBtn.addEventListener("click", submit);

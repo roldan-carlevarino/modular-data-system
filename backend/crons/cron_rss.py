@@ -2,6 +2,8 @@ import feedparser
 import psycopg2
 import hashlib
 import math
+import re
+import socket
 from datetime import datetime, timezone
 import os
 
@@ -10,6 +12,9 @@ TOP_PER_CATEGORY = 10
 GLOBAL_THRESHOLD = 3
 
 DEFAULT_WEIGHT = 1.0
+
+# feedparser has no timeout of its own; a hung feed would block the whole cron.
+FEED_TIMEOUT_SEC = 20
 
 
 def freshness_factor(hours):
@@ -26,6 +31,12 @@ def compute_hash(title, link):
     return hashlib.sha256(raw).hexdigest()
 
 
+def _has_kw(kw, text):
+    # Anchor at a word start so short keywords ("eu", "llm") don't match inside
+    # unrelated words ("neural", "queue").
+    return re.search(r"\b" + re.escape(kw), text) is not None
+
+
 def compute_scores(text):
     scores = {
         "ml": 0,
@@ -35,28 +46,28 @@ def compute_scores(text):
     }
 
     for kw in ["stochastic optimization", "foundation model", "reinforcement", "neural network", "fine-tuning"]:
-        if kw in text:
+        if _has_kw(kw, text):
             scores["ml"] += 3
 
     for kw in ["lasso", "llm"]:
-        if kw in text:
+        if _has_kw(kw, text):
             scores["ml"] += 1.5
     scores["ml"] = min(scores["ml"], 10)
 
     for kw in ["interest rate", "inflation", "monetary policy"]:
-        if kw in text:
+        if _has_kw(kw, text):
             scores["markets"] += 2.5
 
     scores["markets"] = min(scores["markets"], 10)
 
     for kw in ["cointegration", "time series", "regression"]:
-        if kw in text:
+        if _has_kw(kw, text):
             scores["quant"] += 4
 
     scores["quant"] = min(scores["quant"], 10)
 
     for kw in ["legislation", "policy", "executive order", "spain", "eu"]:
-        if kw in text:
+        if _has_kw(kw, text):
             scores["politics"] += 3
 
     scores["politics"] = min(scores["politics"], 10)
@@ -65,7 +76,15 @@ def compute_scores(text):
 
 
 def main():
+    socket.setdefaulttimeout(FEED_TIMEOUT_SEC)
     conn = psycopg2.connect(os.getenv("TASKS_URL"), sslmode="require")
+    try:
+        _run(conn)
+    finally:
+        conn.close()
+
+
+def _run(conn):
     cur = conn.cursor()
 
     cur.execute("""
@@ -78,10 +97,12 @@ def main():
     candidates = []
 
 
-    for source_id, name, url, base_weight in sources:
+    for source_id, _name, url, base_weight in sources:
         feed = feedparser.parse(url)
 
         for entry in feed.entries:
+            if not entry.get("title") or not entry.get("link"):
+                continue
             text = (entry.title + " " + entry.get("summary", "")).lower()
 
             pubdate = None
@@ -141,7 +162,13 @@ def main():
         art["global_rank"] = i + 1
 
 
-    
+    # If every feed failed (e.g. network down) keep the previous selection
+    # instead of wiping the table.
+    if not selected_by_category:
+        print("[rss] no candidates fetched; keeping existing articles")
+        cur.close()
+        return
+
     cur.execute("DELETE FROM rss_articles")
 
     for art in selected_by_category:
@@ -170,7 +197,7 @@ def main():
         ))
 
     conn.commit()
-    conn.close()
+    cur.close()
 
 if __name__ == "__main__":
     main()

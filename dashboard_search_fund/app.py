@@ -238,7 +238,7 @@ def generate_fake_data():
             "Ventas": np.random.uniform(500000, 5000000),
             "EBITDA": np.random.uniform(50000, 800000),
             "EBITDA_Pct": np.random.uniform(5, 25),
-            "Status": "Activo" if current_stage < 14 else "Cerrado",
+            "Status": "Activo" if current_stage < 13 else "Cerrado",
             "Descartado": np.random.random() < probabilidad_descarte,
             "Dias_Etapa": np.random.randint(5, 120)
         })

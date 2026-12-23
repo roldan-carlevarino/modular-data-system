@@ -958,7 +958,7 @@
   height: 48px;
   border-radius: 50%;
   border: 1px solid var(--border-color);
-  background: var(--accent-color, #60a5fa);
+  background: var(--accent-primary, #60a5fa);
   color: #fff;
   font-size: 1.6rem;
   line-height: 1;
@@ -1437,7 +1437,7 @@
   font-size: 0.8rem;
 }
 .img-resize-label {
-  color: var(--text-muted, #888);
+  color: var(--text-tertiary, #888);
   white-space: nowrap;
 }
 .img-resize-input {
@@ -1462,7 +1462,7 @@
   padding: 0.25rem 0.45rem;
   border-radius: 5px;
   background: transparent;
-  color: var(--text-muted, #888);
+  color: var(--text-tertiary, #888);
   border: 1px solid var(--border-color, #444);
   font-size: 0.78rem;
   cursor: pointer;
@@ -1553,7 +1553,7 @@
   color: var(--accent-solid);
 }
 .excel-toolbar-hint {
-  color: var(--text-muted, #888);
+  color: var(--text-tertiary, #888);
   font-size: 0.72rem;
 }
 .excel-toolbar-hint code {
@@ -1690,7 +1690,7 @@
 }
 .btn-insert-chart {
   background: none;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-color);
   border-radius: 4px;
   color: var(--text-secondary);
   cursor: pointer;
@@ -1698,7 +1698,7 @@
   padding: 2px 8px;
 }
 .btn-insert-chart:hover {
-  background: var(--surface-hover);
+  background: var(--bg-hover);
   color: var(--text-primary);
 }
 .mermaid-render {
@@ -1952,7 +1952,7 @@
   padding: 0.3rem 0.5rem;
 }
 .ingest-page-sep {
-  color: var(--text-muted);
+  color: var(--text-tertiary);
   font-size: 0.85rem;
 }
 .ingest-options {

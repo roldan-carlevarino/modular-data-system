@@ -1,8 +1,3 @@
-const API_BASE = "https://api-dashboard-production-fc05.up.railway.app";
-const API_LIST = `${API_BASE}/shopping/list`;
-const API_ITEMS = `${API_BASE}/shopping/items`;
-const API_INSERT = `${API_BASE}/shopping/insert_list`;
-const API_DELETE = `${API_BASE}/shopping/delete_list`;
 
 let availableItems = [];
 let currentList = [];
@@ -10,9 +5,7 @@ let currentList = [];
 // Cargar lista actual
 async function loadShoppingList() {
     try {
-        const res = await fetch(API_LIST);
-        if (!res.ok) throw new Error("Failed to load list");
-        currentList = await res.json();
+        currentList = await api.get("/shopping/list");
         renderShoppingList();
     } catch (err) {
         console.error("Error loading shopping list:", err);
@@ -22,9 +15,7 @@ async function loadShoppingList() {
 // Cargar items disponibles
 async function loadAvailableItems() {
     try {
-        const res = await fetch(API_ITEMS);
-        if (!res.ok) throw new Error("Failed to load items");
-        availableItems = await res.json();
+        availableItems = await api.get("/shopping/items");
     } catch (err) {
         console.error("Error loading available items:", err);
     }
@@ -71,16 +62,7 @@ function renderShoppingList() {
 // Agregar item a la lista
 async function addToList(item) {
     try {
-        const res = await fetch(API_INSERT, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ items: [item] })
-        });
-
-        if (!res.ok) {
-            const errorText = await res.text();
-            throw new Error(`Failed to add item: ${errorText}`);
-        }
+        await api.post("/shopping/insert_list", { items: [item] });
         await loadShoppingList();
     } catch (err) {
         console.error("Error adding item:", err);
@@ -90,16 +72,7 @@ async function addToList(item) {
 // Eliminar item de la lista
 async function removeFromList(item) {
     try {
-        const res = await fetch(API_DELETE, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ items: [item] })
-        });
-
-        if (!res.ok) {
-            const errorText = await res.text();
-            throw new Error(`Failed to remove item: ${errorText}`);
-        }
+        await api.post("/shopping/delete_list", { items: [item] });
         await loadShoppingList();
     } catch (err) {
         console.error("Error removing item:", err);

@@ -1,6 +1,7 @@
 import os
+import secrets
 import bcrypt
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from jose import JWTError, jwt
@@ -9,7 +10,12 @@ from pydantic import BaseModel
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 # ---- Config from env ----
-JWT_SECRET = os.getenv("JWT_SECRET", "fallback-secret-change-me")
+JWT_SECRET = os.getenv("JWT_SECRET") or ""
+if not JWT_SECRET:
+    # Never fall back to a well-known secret (tokens could be forged). A random
+    # per-process secret is safe; tokens just stop being valid after a restart.
+    JWT_SECRET = secrets.token_urlsafe(48)
+    print("[auth] warning: JWT_SECRET not set, using a random per-process secret")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = 24 * 7  # 7 days
 
@@ -43,7 +49,7 @@ def verify_password(plain: str, hashed: str) -> bool:
 
 
 def create_access_token(subject: str) -> str:
-    expire = datetime.utcnow() + timedelta(hours=JWT_EXPIRE_HOURS)
+    expire = datetime.now(timezone.utc) + timedelta(hours=JWT_EXPIRE_HOURS)
     payload = {"sub": subject, "exp": expire}
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 

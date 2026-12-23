@@ -2,7 +2,7 @@
 // AUTH MODULE — login, token management, protected fetch
 // ============================================================
 
-const AUTH_API = "https://api-dashboard-production-fc05.up.railway.app/auth";
+const AUTH_API = API_BASE + "/auth";
 const AUTH_TOKEN_KEY = "dashboard.authToken";
 
 // ---- Token helpers ----
@@ -18,10 +18,16 @@ function clearAuthToken() {
   localStorage.removeItem(AUTH_TOKEN_KEY);
 }
 
+// JWT segments are base64url (no padding, '-' and '_'), which atob() rejects
+function decodeJwtPayload(token) {
+  const b64 = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+  return JSON.parse(atob(b64.padEnd(b64.length + (4 - b64.length % 4) % 4, '=')));
+}
+
 function isTokenExpired(token) {
   if (!token) return true;
   try {
-    const payload = JSON.parse(atob(token.split('.')[1]));
+    const payload = decodeJwtPayload(token);
     return payload.exp * 1000 < Date.now();
   } catch {
     return true;
@@ -37,7 +43,7 @@ function getCurrentUsername() {
   const token = getAuthToken();
   if (!token) return null;
   try {
-    const payload = JSON.parse(atob(token.split('.')[1]));
+    const payload = decodeJwtPayload(token);
     return payload.sub || null;
   } catch { return null; }
 }
@@ -105,8 +111,9 @@ window.fetch = function(url, options = {}) {
   const token = getAuthToken();
 
   // Don't add auth header to login requests or external URLs
-  const isAuthEndpoint = typeof url === 'string' && url.includes('/auth/login');
-  const isApiCall = typeof url === 'string' && url.includes('api-dashboard-production');
+  const urlStr = typeof url === 'string' ? url : (url instanceof URL ? url.href : (url && url.url) || '');
+  const isAuthEndpoint = urlStr.includes('/auth/login');
+  const isApiCall = urlStr.startsWith(API_BASE);
 
   // Short-circuit API calls when unauthenticated or token is expired —
   // prevents network spam on initial load and from polling intervals
@@ -151,13 +158,17 @@ window.fetch = function(url, options = {}) {
 
 // ---- Login UI ----
 function showLoginScreen() {
-  document.getElementById('loginOverlay').style.display = 'flex';
-  document.getElementById('dashboardMain').style.display = 'none';
+  const overlay = document.getElementById('loginOverlay');
+  const main = document.getElementById('dashboardMain');
+  if (overlay) overlay.style.display = 'flex';
+  if (main) main.style.display = 'none';
 }
 
 function showDashboard() {
-  document.getElementById('loginOverlay').style.display = 'none';
-  document.getElementById('dashboardMain').style.display = '';
+  const overlay = document.getElementById('loginOverlay');
+  const main = document.getElementById('dashboardMain');
+  if (overlay) overlay.style.display = 'none';
+  if (main) main.style.display = '';
 }
 
 function setupLoginForm() {

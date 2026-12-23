@@ -6,10 +6,12 @@
 #include <time.h>
 
 #include "ui.h"
+#include "api.h"
+#include "secrets.h"
 
 
-const char* ssid = "Xior-residents";
-const char* password = "Xior2022!";
+const char* ssid = WIFI_SSID;
+const char* password = WIFI_PASSWORD;
 const char* tz_netherlands = "CET-1CEST,M3.5.0/2,M10.5.0/3";
 static const bool BATTERY_SAVER = true;
 static bool time_synced = false;
@@ -149,12 +151,18 @@ void setup() {
 
     pinMode(PHYSICAL_BUTTON_PIN, PHYSICAL_BUTTON_ACTIVE_LOW ? INPUT_PULLUP : INPUT);
 
+    // usar URL de API personalizada si se define en secrets.h
+    if (strlen(API_BASE_URL) > 0) {
+        set_api_base_url(API_BASE_URL);
+    }
+
     // iniciar interfaz (siempre visible, con o sin WiFi)
     init_ui();
 
     // conectar wifi y sincronizar hora local (Maastricht)
     if (connect_wifi()) {
         time_synced = sync_time_netherlands();
+        api_login(); // obtener token JWT para las peticiones al backend
     }
 }
 

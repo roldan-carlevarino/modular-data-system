@@ -1,6 +1,3 @@
-const WATER_API_BASE = "https://api-dashboard-production-fc05.up.railway.app";
-const WATER_TODAY_API = `${WATER_API_BASE}/water/today`;
-const WATER_DRINK_API = `${WATER_API_BASE}/water/drink`;
 
 let waterIsUpdating = false;
 
@@ -21,12 +18,7 @@ function setWaterTotal(totalMl) {
 
 async function loadWaterToday() {
   try {
-    const response = await fetch(WATER_TODAY_API);
-    if (!response.ok) {
-      throw new Error(`Failed to load water total (${response.status})`);
-    }
-
-    const data = await response.json();
+    const data = await api.get("/water/today");
     setWaterTotal(data.water_total || 0);
     setWaterStatus("");
   } catch (error) {
@@ -42,23 +34,13 @@ async function addWater(amountMl) {
   setWaterStatus("Updating...");
 
   try {
-    const response = await fetch(WATER_DRINK_API, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        water_increase: amountMl,
-        water_event: "quick_add",
-      }),
+    const data = await api.post("/water/drink", {
+      water_increase: amountMl,
+      water_event: "quick_add",
     });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(errorText || `Failed to update water (${response.status})`);
-    }
-
-    const data = await response.json();
     setWaterTotal(data.water_total || 0);
     setWaterStatus(`+${amountMl} ml added`);
+    window.healthIndex?.refresh();
   } catch (error) {
     console.error("Error updating water:", error);
     setWaterStatus("Could not update water", true);

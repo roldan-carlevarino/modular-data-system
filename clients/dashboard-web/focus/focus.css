@@ -126,12 +126,12 @@
 }
 
 .status-active {
-  color: var(--success);
+  color: var(--color-success);
   font-weight: bold;
 }
 
 .status-ended {
-  color: var(--text-muted);
+  color: var(--text-tertiary);
 }
 
 /* ===== PROJECTS LIST ===== */
@@ -738,7 +738,7 @@
 
 #addCustomExpBtn {
   color: var(--text-primary);
-  background-color: var(--accent-secondary);
+  background-color: var(--bg-tertiary);
 }
 
 #startPomodoroBtn {

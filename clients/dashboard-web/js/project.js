@@ -1,6 +1,6 @@
 // ---------------- PROJECTS ----------------
 
-const PROJECTS_URL = "https://api-dashboard-production-fc05.up.railway.app/projects/";
+const PROJECTS_URL = API_BASE + "/projects/";
 const projectsList = document.getElementById("projects");
 const pomodoroProjectsList = document.getElementById("pomodoroProjects");
 const SCHEMAS_STORAGE_KEY = "dashboard.projectSchemas.v1";
@@ -9,6 +9,7 @@ let cachedProjects = [];
 let schemaAutosaveTimer = null;
 let activeProjectId = null;
 const collapsedProjectIds = new Set();
+
 
 function normalizeProjectType(rawType) {
   const t = String(rawType || '').trim().toLowerCase();
@@ -542,7 +543,6 @@ function renderProjects(container, clickable = false) {
       return res.json();
     })
     .then(projects => {
-      console.log("Projects recibidos:", projects);
       cachedProjects = Array.isArray(projects) ? projects : [];
       updateSchemaProjectOptions(cachedProjects);
       
@@ -591,10 +591,10 @@ function renderProjects(container, clickable = false) {
           content.innerHTML = `
             <button class="project-toggle" type="button" ${hasChildren ? '' : 'disabled'}>${toggle}</button>
             <span class="project-icon">${icon}</span>
-            <span class="project-name">${project.name}</span>
-            <button class="project-attachments-btn" type="button" title="Spreadsheets attached to this project" data-project-id="${project.id}" data-project-name="${(project.name || '').replace(/"/g, '&quot;')}">📑</button>
-            <button class="project-archive-btn" type="button" title="Archive this project" data-project-id="${project.id}">🗄️</button>
-            ${project.description ? `<span class="project-desc">${project.description}</span>` : ''}
+            <span class="project-name">${escapeHtml(project.name)}</span>
+            <button class="project-attachments-btn" type="button" title="Spreadsheets attached to this project" data-project-id="${escapeHtml(project.id)}" data-project-name="${escapeHtml(project.name)}">📑</button>
+            <button class="project-archive-btn" type="button" title="Archive this project" data-project-id="${escapeHtml(project.id)}">🗄️</button>
+            ${project.description ? `<span class="project-desc">${escapeHtml(project.description)}</span>` : ''}
           `;
 
           const toggleBtn = content.querySelector('.project-toggle');
@@ -659,7 +659,7 @@ function renderProjects(container, clickable = false) {
     .catch(err => {
       console.error("Error cargando projects:", err);
       if (container) {
-        container.innerHTML = `<li class="error">Error loading projects: ${err.message}</li>`;
+        container.innerHTML = `<li class="error">Error loading projects: ${escapeHtml(err.message)}</li>`;
       }
     });
 }
@@ -744,8 +744,8 @@ function renderArchivedProjects() {
           content.className = 'project-content';
           content.innerHTML = `
             <span class="project-icon">${icon}</span>
-            <span class="project-name">${project.name}</span>
-            <button class="project-restore-btn" type="button" title="Restore this project" data-project-id="${project.id}">↩️</button>
+            <span class="project-name">${escapeHtml(project.name)}</span>
+            <button class="project-restore-btn" type="button" title="Restore this project" data-project-id="${escapeHtml(project.id)}">↩️</button>
           `;
 
           content.querySelector('.project-restore-btn')
@@ -757,7 +757,7 @@ function renderArchivedProjects() {
     })
     .catch(err => {
       console.error('Error cargando archived projects:', err);
-      archivedProjectsList.innerHTML = `<li class="error">Error loading archived projects: ${err.message}</li>`;
+      archivedProjectsList.innerHTML = `<li class="error">Error loading archived projects: ${escapeHtml(err.message)}</li>`;
     });
 }
 
@@ -785,8 +785,9 @@ if (newProjectBtn) {
     newProjectParent.innerHTML = '<option value="">\u2014 No parent (root) \u2014</option>';
     try {
       const res = await fetch(PROJECTS_URL);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const projects = await res.json();
-      projects.forEach(p => {
+      (Array.isArray(projects) ? projects : []).forEach(p => {
         const o = document.createElement('option');
         o.value = p.id;
         o.textContent = '\u00a0'.repeat((String(p.path).match(/\./g) || []).length * 2) + p.name;
@@ -829,8 +830,8 @@ if (newProjectBtn) {
       document.getElementById('newProjectDesc').value = '';
       newProjectSave.textContent = 'Save';
 
-      // Reload list
-      renderProjects(pomodoroProjectsList, true);
+      // Reload every project view (lists + schema selector)
+      refreshAllProjectViews();
     } catch (err) {
       console.error(err);
       alert('Error creating project');
@@ -957,13 +958,16 @@ function loadUniver() {
       const s = document.createElement('script');
       s.src = src;
       s.onload = resolve;
-      s.onerror = () => reject(new Error(`Failed to load ${src}`));
+      s.onerror = () => { s.remove(); reject(new Error(`Failed to load ${src}`)); };
       document.head.appendChild(s);
     }));
   }, Promise.resolve());
 
   promise.then(() => {
     projectAttachmentsState.univerLoaded = true;
+    projectAttachmentsState.univerLoading = null;
+  }, () => {
+    // Allow a retry on the next open instead of caching the rejected promise
     projectAttachmentsState.univerLoading = null;
   });
 
@@ -1029,7 +1033,12 @@ function setPaStatus(text) {
 
 async function openProjectAttachmentsModal(projectId, projectName) {
   const modal = ensureProjectAttachmentsModal();
-  projectAttachmentsState = { projectId, projectName, list: [], currentId: null, xs: null, dirty: false };
+  projectAttachmentsState = {
+    projectId, projectName, list: [], currentId: null,
+    univer: null, univerAPI: null, workbook: null, dirty: false,
+    univerLoaded: projectAttachmentsState.univerLoaded,
+    univerLoading: projectAttachmentsState.univerLoading,
+  };
   modal.querySelector('#paProjectName').textContent = projectName || `Project #${projectId}`;
   modal.querySelector('#paNameInput').value = '';
   disposeUniverEditor();
@@ -1047,6 +1056,8 @@ function closeProjectAttachmentsModal() {
   projectAttachmentsState = {
     projectId: null, projectName: '', list: [], currentId: null,
     univer: null, univerAPI: null, workbook: null, dirty: false,
+    univerLoaded: projectAttachmentsState.univerLoaded,
+    univerLoading: projectAttachmentsState.univerLoading,
   };
 }
 

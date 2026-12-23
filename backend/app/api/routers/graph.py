@@ -46,7 +46,7 @@ def get_graph():
     try:
         # ── Projects (with parent self-reference) ──────────────────────
         cur.execute("SELECT id, name, parent_id, type, status FROM projects")
-        for pid, name, parent_id, ptype, status in cur.fetchall():
+        for pid, name, _parent_id, ptype, status in cur.fetchall():
             add_node("project", pid, name, project_type=ptype, status=status)
         # parent edges (after all projects added)
         cur.execute("SELECT id, parent_id FROM projects WHERE parent_id IS NOT NULL")

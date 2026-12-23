@@ -36,12 +36,12 @@ def _login() -> str:
     return token
 
 
-def _post(path: str, token: str, body: dict):
+def _post(path: str, token: str, body: dict, timeout: float = 120):
     req = urllib.request.Request(
         f"{API_BASE}{path}", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode())
 
 
@@ -58,7 +58,8 @@ def main():
               f"({'reused' if disc.get('already') else 'new'})")
     except Exception as e:  # noqa: BLE001
         print(f"[careers] discovery enqueue failed: {e}")
-    fetched = _post("/careers/opportunities/fetch", token, {})
+    # Fetching hits every configured source live; allow as long as the worker does.
+    fetched = _post("/careers/opportunities/fetch", token, {}, timeout=600)
     print(f"[careers] fetched: {fetched.get('inserted')} new from "
           f"{fetched.get('sources')} source(s)")
     scored = _post("/careers/opportunities/rescore", token, {"scope": "unscored"})

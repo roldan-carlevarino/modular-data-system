@@ -3,7 +3,6 @@ from pydantic import BaseModel
 from typing import Optional, List
 import psycopg2
 import os
-from datetime import date
 
 from routers.tz import local_today
 
@@ -150,7 +149,7 @@ def get_exercise_history(routine_exercise_id: int):
             {
                 "date": r[0].isoformat(),
                 "set_number": r[1],
-                "weight": float(r[2]) if r[2] else None,
+                "weight": float(r[2]) if r[2] is not None else None,
                 "reps": r[3],
                 "rir": r[4],
                 "notes": r[5]
@@ -308,6 +307,14 @@ def get_today_session(routine_id: Optional[int] = None):
     
     # No session today - if routine_id provided, create one
     if routine_id:
+        cur.execute("SELECT routine FROM gym_routine WHERE id = %s", (routine_id,))
+        routine_row = cur.fetchone()
+        if not routine_row:
+            cur.close()
+            conn.close()
+            raise HTTPException(status_code=404, detail="Routine not found")
+        routine_name = routine_row[0]
+
         cur.execute("""
             INSERT INTO gym_log_session (date, routine_id)
             VALUES (%s, %s)
@@ -315,11 +322,7 @@ def get_today_session(routine_id: Optional[int] = None):
         """, (today, routine_id))
         new_id = cur.fetchone()[0]
         conn.commit()
-        
-        # Get routine name
-        cur.execute("SELECT routine FROM gym_routine WHERE id = %s", (routine_id,))
-        routine_name = cur.fetchone()[0]
-        
+
         cur.close()
         conn.close()
         
@@ -412,7 +415,7 @@ def get_exercise_sets(exercise_log_id: int):
             {
                 "id": s[0],
                 "set_number": s[1],
-                "weight": float(s[2]) if s[2] else None,
+                "weight": float(s[2]) if s[2] is not None else None,
                 "reps": s[3],
                 "rir": s[4],
                 "notes": s[5]

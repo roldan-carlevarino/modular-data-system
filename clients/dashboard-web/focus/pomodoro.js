@@ -1,4 +1,4 @@
-const API_URL = 'https://api-dashboard-production-fc05.up.railway.app';
+const POMODORO_API_BASE = API_BASE;
 
 document.addEventListener('DOMContentLoaded', () => {
     let pomState      = null;   // { pomodoroId, activeType, studyRemaining, restRemaining, focusNow, expectations }
@@ -6,6 +6,8 @@ document.addEventListener('DOMContentLoaded', () => {
     let allProjects   = [];     // flat list from /projects/
     let projectMap    = {};     // id -> project object
     let focusPanelOpen = false;
+    let timerSyncedAt = 0;      // Date.now() when pomState remaining values were last synced
+
 
     // DOM
     const startForm          = document.getElementById('startForm');
@@ -30,13 +32,15 @@ document.addEventListener('DOMContentLoaded', () => {
         checkCurrentPomodoro();
     });
     loadTodayPomodoros();
-    setInterval(loadTodayPomodoros, 60000);
+    visibleInterval(loadTodayPomodoros, 60000);
 
     // ── Load projects from API ───────────────────────────────────
     async function loadProjects() {
         try {
-            const res = await fetch(`${API_URL}/projects/`);
-            allProjects = await res.json();
+            const res = await fetch(`${POMODORO_API_BASE}/projects/`);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json();
+            allProjects = Array.isArray(data) ? data : [];
             projectMap = {};
             allProjects.forEach(p => { projectMap[p.id] = p; });
         } catch (e) { console.error('Failed to load projects', e); }
@@ -169,7 +173,7 @@ document.addEventListener('DOMContentLoaded', () => {
             : { ref_type: 'manual', ref_id: 0 };
 
         try {
-            const res = await fetch(`${API_URL}/pomodoro/start`, {
+            const res = await fetch(`${POMODORO_API_BASE}/pomodoro/start`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ initial_focus: initialFocus, expectations })
@@ -185,7 +189,7 @@ document.addEventListener('DOMContentLoaded', () => {
     switchBtn?.addEventListener('click', async () => {
         switchBtn.disabled = true;
         try {
-            const res = await fetch(`${API_URL}/pomodoro/change_state`, { method: 'POST' });
+            const res = await fetch(`${POMODORO_API_BASE}/pomodoro/change_state`, { method: 'POST' });
             if (res.ok) await checkCurrentPomodoro();
         } catch (e) { console.error(e); }
         switchBtn.disabled = false;
@@ -204,7 +208,7 @@ document.addEventListener('DOMContentLoaded', () => {
     endBtn?.addEventListener('click', async () => {
         if (!confirm('End this study block?')) return;
         try {
-            const res = await fetch(`${API_URL}/pomodoro/end`, {
+            const res = await fetch(`${POMODORO_API_BASE}/pomodoro/end`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ contents: [] })
@@ -222,7 +226,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // ── Core functions ───────────────────────────────────────────
     async function checkCurrentPomodoro() {
         try {
-            const res  = await fetch(`${API_URL}/pomodoro/current`);
+            const res  = await fetch(`${POMODORO_API_BASE}/pomodoro/current`);
             const data = await res.json();
             if (data && data.pomodoro_id) {
                 pomState = {
@@ -233,6 +237,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     focusNow:       data.focus_now,
                     expectations:   data.expectations || []
                 };
+                timerSyncedAt = Date.now();
                 startForm.style.display      = 'none';
                 activePomodoro.style.display = 'block';
                 updateDisplays();
@@ -248,12 +253,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function startLocalTimer() {
         stopTimer();
+        // Derive remaining time from the wall clock so throttled/background tabs don't drift
         timerInterval = setInterval(() => {
             if (!pomState) return;
+            const now = Date.now();
+            const elapsed = Math.floor((now - timerSyncedAt) / 1000);
+            if (elapsed <= 0) return;
+            timerSyncedAt += elapsed * 1000;
             if (pomState.activeType === 'study') {
-                pomState.studyRemaining = Math.max(0, pomState.studyRemaining - 1);
+                pomState.studyRemaining = Math.max(0, pomState.studyRemaining - elapsed);
             } else {
-                pomState.restRemaining = Math.max(0, pomState.restRemaining - 1);
+                pomState.restRemaining = Math.max(0, pomState.restRemaining - elapsed);
             }
             updateDisplays();
         }, 1000);
@@ -314,14 +324,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 e.ref_type === fn.ref_type &&
                 Number(e.ref_id) === Number(fn.ref_id);
             const label    = resolveLabel(e.ref_type, e.ref_id, e.details);
-            const isCustom = e.ref_type === 'manual' && (e.ref_id === 0 || !e.ref_id);
+            const isCustom = e.ref_type === 'manual';
             return `<div class="exp-row ${isActive ? 'exp-row--active' : ''} ${isCustom ? 'exp-row--custom' : ''}">
                 <div class="exp-row-main">
-                    <span class="exp-row-label">${label}</span>
-                    <span class="exp-row-weight">w:${e.weight}</span>
+                    <span class="exp-row-label">${escapeHtml(label)}</span>
+                    <span class="exp-row-weight">w:${escapeHtml(e.weight)}</span>
                     ${isActive ? '<span class="exp-row-badge">▶ now</span>' : ''}
                 </div>
-                ${!isCustom && e.details ? `<div class="exp-row-details">${e.details}</div>` : ''}
+                ${!isCustom && e.details ? `<div class="exp-row-details">${escapeHtml(e.details)}</div>` : ''}
             </div>`;
         }).join('');
 
@@ -355,10 +365,10 @@ document.addEventListener('DOMContentLoaded', () => {
             const label    = resolveLabel(e.ref_type, e.ref_id, e.details);
             return `<button
                 class="focus-pick-btn ${isActive ? 'focus-pick-btn--active' : ''}"
-                data-reftype="${e.ref_type}"
-                data-refid="${e.ref_id}"
+                data-reftype="${escapeHtml(e.ref_type)}"
+                data-refid="${escapeHtml(e.ref_id)}"
                 ${isActive ? 'disabled' : ''}
-            ><span class="focus-pick-name">${label}</span>${!isActive && e.ref_type !== 'manual' && e.details ? `<span class="focus-pick-details">${e.details}</span>` : ''}<span class="focus-pick-weight">w:${e.weight}</span></button>`;
+            ><span class="focus-pick-name">${escapeHtml(label)}</span>${!isActive && e.ref_type !== 'manual' && e.details ? `<span class="focus-pick-details">${escapeHtml(e.details)}</span>` : ''}<span class="focus-pick-weight">w:${escapeHtml(e.weight)}</span></button>`;
         }).join('');
 
         changeFocusPanel.innerHTML = `<div class="focus-pick-list">${buttons}</div>`;
@@ -369,7 +379,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const refType = btn.dataset.reftype;
                 const refId   = parseInt(btn.dataset.refid);
                 try {
-                    const res = await fetch(`${API_URL}/pomodoro/change_focus`, {
+                    const res = await fetch(`${POMODORO_API_BASE}/pomodoro/change_focus`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ focus: { ref_type: refType, ref_id: refId } })
@@ -399,7 +409,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // ── Today's sessions ─────────────────────────────────────────
     async function loadTodayPomodoros() {
         try {
-            const res       = await fetch(`${API_URL}/pomodoro/today`);
+            const res       = await fetch(`${POMODORO_API_BASE}/pomodoro/today`);
             const pomodoros = await res.json();
             if (!todayDiv || !Array.isArray(pomodoros)) return;
             if (pomodoros.length === 0) {

@@ -2,6 +2,7 @@ from fastapi import APIRouter, Query, HTTPException, UploadFile, File, Form
 from b2sdk.v2 import InMemoryAccountInfo, B2Api
 import os
 import mimetypes
+import re
 import time
 
 router = APIRouter()
@@ -81,10 +82,12 @@ async def upload_file(
         api, bucket = _get_b2()
 
         content = await file.read()
-        safe_name = f"{int(time.time())}_{file.filename.replace(' ', '_')}"
+        original = os.path.basename((file.filename or "upload").replace("\\", "/"))
+        original = re.sub(r"[^A-Za-z0-9._-]+", "_", original).strip("._") or "upload"
+        safe_name = f"{int(time.time())}_{original}"
         b2_path = f"intel/{concept_id}/{block_id}/{safe_name}"
 
-        content_type = file.content_type or mimetypes.guess_type(file.filename)[0] or "application/octet-stream"
+        content_type = file.content_type or mimetypes.guess_type(original)[0] or "application/octet-stream"
 
         bucket.upload_bytes(
             data_bytes=content,

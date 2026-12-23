@@ -7,10 +7,11 @@ const monthCalendarTitle = document.getElementById('monthCalendarTitle');
 const monthCalendarGrid = document.getElementById('monthCalendarGrid');
 const monthCalendarPrev = document.getElementById('monthCalendarPrev');
 const monthCalendarNext = document.getElementById('monthCalendarNext');
-const CALENDAR_API_BASE = "https://api-dashboard-production-fc05.up.railway.app";
+const CALENDAR_API_BASE = API_BASE;
 
 let draggedHour = null;
 let currentSlotsByHour = {};
+let scheduleRenderSeq = 0;
 let selectedDate = new Date();
 let monthCursor = new Date(selectedDate.getFullYear(), selectedDate.getMonth(), 1);
 let monthActivityCountByIso = {};
@@ -188,15 +189,16 @@ async function loadActivities() {
   }
 
   const payload = await res.json();
-  currentSlotsByHour = {};
+  const slotsByHour = {};
   (payload.slots || []).forEach(slot => {
     const items = Array.isArray(slot.items)
       ? slot.items.slice().sort((a, b) => (a.start_minute ?? 0) - (b.start_minute ?? 0))
       : (slot.item ? [slot.item] : []);
 
-    currentSlotsByHour[slot.hour] = slot;
-    currentSlotsByHour[slot.hour].items = items;
+    slotsByHour[slot.hour] = slot;
+    slotsByHour[slot.hour].items = items;
   });
+  return slotsByHour;
 }
 
 async function saveActivity(hour, data) {
@@ -209,7 +211,8 @@ async function saveActivity(hour, data) {
     body: JSON.stringify({
       item_id: data.item_id ?? null,
       title: data.title,
-      item_kind: 'note',
+      item_kind: data.item_kind || 'note',
+      featured: Boolean(data.featured),
       start_minute: data.start_minute,
       duration_minutes: data.duration_minutes
     })
@@ -280,6 +283,8 @@ async function addTaskToSlot(hour) {
       await saveActivity(hour, {
         item_id: first.id,
         title: first.title,
+        item_kind: first.item_kind,
+        featured: first.featured,
         start_minute: 0,
         duration_minutes: 30
       });
@@ -328,12 +333,16 @@ async function adjustTaskDuration(hour, targetItemId) {
       await saveActivity(hour, {
         item_id: second.id,
         title: second.title,
+        item_kind: second.item_kind,
+        featured: second.featured,
         start_minute: newBoundary,
         duration_minutes: newSecondDuration
       });
       await saveActivity(hour, {
         item_id: first.id,
         title: first.title,
+        item_kind: first.item_kind,
+        featured: first.featured,
         start_minute: 0,
         duration_minutes: newFirstDuration
       });
@@ -341,12 +350,16 @@ async function adjustTaskDuration(hour, targetItemId) {
       await saveActivity(hour, {
         item_id: first.id,
         title: first.title,
+        item_kind: first.item_kind,
+        featured: first.featured,
         start_minute: 0,
         duration_minutes: newFirstDuration
       });
       await saveActivity(hour, {
         item_id: second.id,
         title: second.title,
+        item_kind: second.item_kind,
+        featured: second.featured,
         start_minute: newBoundary,
         duration_minutes: newSecondDuration
       });
@@ -375,6 +388,8 @@ function makeTaskRow(hour, item, showAdd) {
       await saveActivity(hour, {
         item_id: item.id,
         title: next,
+        item_kind: item.item_kind,
+        featured: item.featured,
         start_minute: item.start_minute ?? 0,
         duration_minutes: item.duration_minutes ?? 60
       });
@@ -449,15 +464,20 @@ async function renderSchedule() {
   const options = { weekday: 'long', month: 'long', day: 'numeric' };
   scheduleDate.textContent = day.toLocaleDateString('en-US', options);
 
-  scheduleHours.innerHTML = '';
-
+  // Guard against overlapping renders (e.g. fast day clicks) appending slots twice
+  const renderSeq = ++scheduleRenderSeq;
+  let slotsByHour;
   try {
-    await loadActivities();
+    slotsByHour = await loadActivities();
   } catch (err) {
+    if (renderSeq !== scheduleRenderSeq) return;
     console.error('Error loading calendar activities:', err);
     scheduleHours.innerHTML = '<div class="hour-slot" style="grid-column:1 / -1;">Error loading calendar</div>';
     return;
   }
+  if (renderSeq !== scheduleRenderSeq) return;
+  currentSlotsByHour = slotsByHour;
+  scheduleHours.innerHTML = '';
   
   // Create hourly slots from 5 to 21
   for (let hour = 5; hour <= 21; hour++) {

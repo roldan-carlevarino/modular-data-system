@@ -6,7 +6,7 @@
 // server) and persisted in localStorage so it survives reloads.
 // ============================================================================
 
-const ASK_API_BASE = "https://api-dashboard-production-fc05.up.railway.app";
+const ASK_API_BASE = API_BASE;
 const ASK_STORAGE_KEY = "dashboard.ask.history";
 const ASK_POLL_INTERVAL = 1500;   // ms between polls
 const ASK_POLL_TIMEOUT = 120000;  // ms before giving up
@@ -289,20 +289,40 @@ function renderAskSource(sources) {
 function renderMarkdown(text) {
   if (window.marked && typeof window.marked.parse === "function") {
     try {
-      return window.marked.parse(text, { breaks: true });
+      return sanitizeAskHtml(window.marked.parse(text, { breaks: true }));
     } catch (_) { /* fall through */ }
   }
   return escapeHtml(text).replace(/\n/g, "<br>");
 }
 
-function escapeHtml(s) {
-  return String(s)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+// Answers are LLM output grounded in ingested (possibly remote) content, and
+// marked passes raw HTML through. Strip active content before it hits the DOM;
+// parsing inside a <template> is inert, so nothing executes during cleanup.
+function sanitizeAskHtml(html) {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  tpl.content
+    .querySelectorAll("script, style, iframe, object, embed, form, link, meta, base")
+    .forEach((n) => n.remove());
+  tpl.content.querySelectorAll("*").forEach((el) => {
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      const val = attr.value.trim();
+      if (name.startsWith("on") || name === "style" || name === "srcdoc") {
+        el.removeAttribute(attr.name);
+      } else if ((name === "href" || name === "src" || name === "xlink:href") &&
+                 /^[a-z][a-z0-9+.-]*:/i.test(val) && !/^(https?|mailto):/i.test(val)) {
+        el.removeAttribute(attr.name);
+      }
+    }
+    if (el.tagName === "A") {
+      el.setAttribute("target", "_blank");
+      el.setAttribute("rel", "noopener noreferrer");
+    }
+  });
+  return tpl.innerHTML;
 }
+
 
 // --- persistence -----------------------------------------------------------
 

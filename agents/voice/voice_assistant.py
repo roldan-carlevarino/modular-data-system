@@ -227,6 +227,16 @@ def main():
             return
         except VoiceError as e:
             print(f"  [error] {e}\n")
+        except requests.HTTPError as e:
+            # Token expired (backend JWTs are short-lived): re-login for the next turn.
+            if e.response is not None and e.response.status_code == 401:
+                print("  [auth] sesión caducada, volviendo a iniciar sesión; repite la pregunta\n")
+                try:
+                    session = make_session(login())
+                except (VoiceError, requests.RequestException) as e2:
+                    print(f"  [error] re-login fallido: {e2}\n")
+            else:
+                print(f"  [red] problema de conexión: {e}\n")
         except requests.RequestException as e:
             print(f"  [red] problema de conexión: {e}\n")
 

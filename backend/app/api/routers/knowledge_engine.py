@@ -23,7 +23,7 @@ import json
 import os
 import re
 import unicodedata
-from typing import List, Optional
+from typing import Optional
 
 import psycopg2
 import psycopg2.extras
@@ -313,6 +313,10 @@ def _ensure_schema(cur):
     cur.execute("CREATE INDEX IF NOT EXISTS kn_chat_status_idx ON kn_chat(status, id)")
     cur.execute("ALTER TABLE kn_chat ADD COLUMN IF NOT EXISTS history JSONB NOT NULL DEFAULT '[]'::jsonb")
 
+    # Commit before flagging: read-only endpoints never commit, so otherwise
+    # the DDL would be rolled back on close while the flag says it's done.
+    # Safe because every caller runs this before any other statement.
+    cur.connection.commit()
     _SCHEMA_READY = True
 
 
@@ -359,6 +363,7 @@ def _ensure_embedding_schema(cur):
         CREATE INDEX IF NOT EXISTS kn_embedding_hnsw
         ON kn_embedding USING hnsw (vec vector_cosine_ops)
     """)
+    cur.connection.commit()
     _EMBED_SCHEMA_READY = True
 
 
@@ -409,7 +414,6 @@ def _chunk_text(text: str):
         return chunks
     start = 0
     ord_ = 0
-    step = max(1, CHUNK_TARGET_CHARS - CHUNK_OVERLAP_CHARS)
     while start < n:
         end = min(start + CHUNK_TARGET_CHARS, n)
         # Prefer to break on a paragraph/sentence boundary near the window end.
@@ -431,10 +435,26 @@ def _chunk_text(text: str):
             ord_ += 1
         if end <= start:
             break
-        start = end - CHUNK_OVERLAP_CHARS if end < n else end
-        if start < 0:
-            start = 0
+        next_start = end - CHUNK_OVERLAP_CHARS if end < n else end
+        # Guarantee forward progress even if the overlap ever exceeds the
+        # window (never true with the current constants, so output is unchanged).
+        start = next_start if next_start > start else end
     return chunks
+
+
+def _as_float(val, default=1.0):
+    """Lenient float parse for client/LLM-supplied numbers (None, 'high'...)."""
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_int_or_400(val, field):
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        raise HTTPException(400, f"{field} must be an integer")
 
 
 def _append_event(cur, actor, event_type, payload, basis=None,
@@ -598,6 +618,8 @@ def ingest_document(
         raise HTTPException(400, "content is required")
     if source_type not in VALID_SOURCE_TYPES:
         raise HTTPException(400, f"Invalid source_type. Allowed: {sorted(VALID_SOURCE_TYPES)}")
+    if library_item_id is not None:
+        library_item_id = _as_int_or_400(library_item_id, "library_item_id")
 
     sha = _sha256(content)
     conn = _conn()
@@ -620,10 +642,10 @@ def ingest_document(
                     _append_event(
                         cur, f"human:{user}", "document_library_linked",
                         payload={"document_id": existing[0],
-                                 "library_item_id": int(library_item_id)})
+                                 "library_item_id": library_item_id})
                     cur.execute(
                         "UPDATE kn_document SET library_item_id = %s WHERE id = %s",
-                        (int(library_item_id), existing[0]))
+                        (library_item_id, existing[0]))
                     conn.commit()
             cur.close()
             return {"document_id": existing[0], "duplicate": True}
@@ -640,8 +662,7 @@ def ingest_document(
                 (source_type, title, sha256, raw_content, ingest_event, library_item_id)
             VALUES (%s, %s, %s, %s, %s, %s)
             RETURNING id
-        """, (source_type, title, sha, content, event_id,
-              int(library_item_id) if library_item_id is not None else None))
+        """, (source_type, title, sha, content, event_id, library_item_id))
         document_id = cur.fetchone()[0]
 
         n_chunks = _build_chunks_for_document(cur, document_id, content)
@@ -708,7 +729,7 @@ def ingest_from_library(payload: dict = Body(...), user: str = Depends(get_curre
     library_item_id = payload.get("library_item_id")
     if library_item_id is None:
         raise HTTPException(400, "library_item_id is required")
-    lib_id = int(library_item_id)
+    lib_id = _as_int_or_400(library_item_id, "library_item_id")
 
     conn = _conn()
     try:
@@ -1252,18 +1273,25 @@ def merge_concept(concept_id: int, payload: dict = Body(...), user: str = Depend
     into_id = payload.get("into_id")
     if not into_id:
         raise HTTPException(400, "into_id is required")
-    if int(into_id) == int(concept_id):
+    into_id = _as_int_or_400(into_id, "into_id")
+    if into_id == concept_id:
         raise HTTPException(400, "Cannot merge a concept into itself")
     conn = _conn()
     try:
         cur = conn.cursor()
         _ensure_schema(cur)
-        cur.execute("SELECT id, name FROM kn_concept WHERE id = %s", (concept_id,))
+        cur.execute("SELECT id, name, merged_into FROM kn_concept WHERE id = %s", (concept_id,))
         src = cur.fetchone()
         cur.execute("SELECT id FROM kn_concept WHERE id = %s", (into_id,))
         dst = cur.fetchone()
         if not src or not dst:
             raise HTTPException(404, "Concept not found")
+        if src[2] is not None:
+            raise HTTPException(409, f"Concept {concept_id} is already merged into {src[2]}")
+        # Merge into the surviving concept; refuse if that would close a cycle.
+        into_id = _resolve_concept(cur, into_id)
+        if into_id is None or into_id == concept_id:
+            raise HTTPException(400, "Cannot merge a concept into itself")
 
         _append_event(cur, f"human:{user}", "concept_merged",
                       payload={"from": concept_id, "into": into_id})
@@ -1350,7 +1378,11 @@ def author_unit(payload: dict = Body(...), user: str = Depends(get_current_user)
     role = (payload.get("role") or "claim").strip()
     concept_ids = payload.get("concept_ids") or []
     epistemic_status = (payload.get("epistemic_status") or "authored_human").strip()
-    confidence = float(payload.get("confidence") if payload.get("confidence") is not None else 1.0)
+    confidence = _as_float(payload.get("confidence"), None)
+    if confidence is None:
+        if payload.get("confidence") is not None:
+            raise HTTPException(400, "confidence must be a number")
+        confidence = 1.0
     basis = payload.get("basis") or []
 
     if not content:
@@ -1567,7 +1599,11 @@ def assert_relation(payload: dict = Body(...), user: str = Depends(get_current_u
     src = payload.get("src_concept_id")
     dst = payload.get("dst_concept_id")
     rel_type_raw = (payload.get("rel_type") or "").strip()
-    confidence = float(payload.get("confidence") if payload.get("confidence") is not None else 1.0)
+    confidence = _as_float(payload.get("confidence"), None)
+    if confidence is None:
+        if payload.get("confidence") is not None:
+            raise HTTPException(400, "confidence must be a number")
+        confidence = 1.0
     status = (payload.get("status") or "candidate").strip()
     if not src or not dst or not rel_type_raw:
         raise HTTPException(400, "src_concept_id, dst_concept_id and rel_type are required")
@@ -1577,7 +1613,9 @@ def assert_relation(payload: dict = Body(...), user: str = Depends(get_current_u
     rel_type = _key if _key in REL_TYPES else REL_TYPE_ALIASES.get(_key)
     if rel_type is None:
         raise HTTPException(400, f"Invalid rel_type '{rel_type_raw}'. Allowed: {sorted(REL_TYPES)}")
-    if int(src) == int(dst):
+    src = _as_int_or_400(src, "src_concept_id")
+    dst = _as_int_or_400(dst, "dst_concept_id")
+    if src == dst:
         raise HTTPException(400, "A relation must connect two different concepts")
 
     conn = _conn()
@@ -2006,7 +2044,7 @@ def worker_result(job_id: int, payload: dict = Body(...), user: str = Depends(ge
             if not src or not dst or not raw_rtype or src == dst:
                 continue
             rtype = _canonical_rel_type(raw_rtype)
-            conf = float(rel.get("confidence", 0.6))
+            conf = _as_float(rel.get("confidence"), 0.6)
             ev, _ = _append_event(cur, actor, "relation_generated",
                                   payload={"src": src, "dst": dst, "rel_type": rtype,
                                            "rel_type_raw": raw_rtype},
@@ -2017,7 +2055,7 @@ def worker_result(job_id: int, payload: dict = Body(...), user: str = Depends(ge
                 VALUES (%s, %s, %s, %s, 'candidate', %s)
                 ON CONFLICT (src_concept, dst_concept, rel_type) DO NOTHING
             """, (src, dst, rtype, conf, ev))
-            counts["relations"] += 1
+            counts["relations"] += cur.rowcount
 
         # 3) Units (machine-authored, anchored to concepts).
         for u in units:
@@ -2035,7 +2073,7 @@ def worker_result(job_id: int, payload: dict = Body(...), user: str = Depends(ge
             if not anchor_ids:
                 continue
             role = (u.get("role") or "claim").strip()
-            conf = float(u.get("confidence", 0.6))
+            conf = _as_float(u.get("confidence"), 0.6)
             factuality = (u.get("factuality") or "unknown").strip().lower()
             if factuality not in VALID_FACTUALITY:
                 factuality = "unknown"
@@ -2222,6 +2260,8 @@ def worker_embed_result(payload: dict = Body(...), user: str = Depends(get_curre
             kind = (it.get("kind") or "concept").strip()
             ref_id = it.get("ref_id")
             vec = it.get("vec")
+            if kind not in EMBED_SOURCES:
+                continue
             if ref_id is None or not isinstance(vec, list) or len(vec) != EMBED_DIM:
                 continue
             vec_str = "[" + ",".join(repr(float(x)) for x in vec) + "]"
@@ -2544,20 +2584,23 @@ def worker_chat_result(payload: dict = Body(...), user: str = Depends(get_curren
     model = (payload.get("model") or "").strip() or None
     if chat_id is None:
         raise HTTPException(400, "chat_id is required")
+    chat_id = _as_int_or_400(chat_id, "chat_id")
     conn = _conn()
     try:
         cur = conn.cursor()
         _ensure_schema(cur)
-        _append_event(cur, "machine:worker", "chat_answered",
-                      payload={"chat_id": chat_id, "answer": answer,
-                               "context": context, "model": model},
-                      epistemic_status="generated_machine")
         cur.execute("""
             UPDATE kn_chat
             SET answer = %s, context = %s::jsonb, model = %s,
                 status = 'done', error = NULL, finished_at = NOW()
             WHERE id = %s
-        """, (answer, json.dumps(context), model, int(chat_id)))
+        """, (answer, json.dumps(context), model, chat_id))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "chat not found")
+        _append_event(cur, "machine:worker", "chat_answered",
+                      payload={"chat_id": chat_id, "answer": answer,
+                               "context": context, "model": model},
+                      epistemic_status="generated_machine")
         conn.commit()
         cur.close()
         return {"ok": True, "chat_id": chat_id}
@@ -2579,6 +2622,7 @@ def worker_chat_fail(payload: dict = Body(...), user: str = Depends(get_current_
     error = (payload.get("error") or "unknown error")[:1000]
     if chat_id is None:
         raise HTTPException(400, "chat_id is required")
+    chat_id = _as_int_or_400(chat_id, "chat_id")
     conn = _conn()
     try:
         cur = conn.cursor()
@@ -2587,7 +2631,9 @@ def worker_chat_fail(payload: dict = Body(...), user: str = Depends(get_current_
             UPDATE kn_chat
             SET status = 'error', error = %s, finished_at = NOW()
             WHERE id = %s
-        """, (error, int(chat_id)))
+        """, (error, chat_id))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "chat not found")
         conn.commit()
         cur.close()
         return {"ok": True, "chat_id": chat_id}

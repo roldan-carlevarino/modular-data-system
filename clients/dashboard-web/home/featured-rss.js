@@ -12,15 +12,14 @@ async function loadFeaturedNews() {
     if (!container) return;
 
     try {
-        const res = await fetch('https://api-dashboard-production-fc05.up.railway.app/rss/top-global?limit=3');
-        if (!res.ok) throw new Error('No se pudieron cargar las noticias destacadas');
-        const data = await res.json();
+        const data = await api.get('/rss/top-global', { query: { limit: 3 } });
 
         container.innerHTML = '';
-        data.articles.forEach(article => {
+        (data.articles || []).forEach(article => {
             const link = document.createElement('a');
-            link.href = article.link;
+            if (/^https?:\/\//i.test(article.link || '')) link.href = article.link;
             link.target = '_blank';
+            link.rel = 'noopener noreferrer';
             link.textContent = article.title;
             link.className = 'featured-news-link';
             container.appendChild(link);
@@ -148,9 +147,7 @@ async function loadFeaturedEvents() {
     if (!todayContainer && !upcomingContainer) return;
 
     try {
-        const res = await fetch('https://api-dashboard-production-fc05.up.railway.app/calendar/upcoming?days=14&limit=80');
-        if (!res.ok) throw new Error('Could not load upcoming events');
-        const payload = await res.json();
+        const payload = await api.get('/calendar/upcoming', { query: { days: 14, limit: 80 } });
         const events = Array.isArray(payload.events) ? payload.events : [];
 
         const now = new Date();

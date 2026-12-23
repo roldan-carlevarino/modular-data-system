@@ -354,7 +354,7 @@
 }
 
 .math-session-stat--race .math-session-stat__val {
-    color: var(--accent, #ff8a00);
+    color: var(--color-warning, #ff8a00);
     font-weight: 700;
 }
 

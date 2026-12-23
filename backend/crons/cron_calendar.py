@@ -28,7 +28,7 @@ def _apply_template_for_day(cur, target_day: date):
     templates = cur.fetchall()
 
     created = 0
-    for tpl_id, start_hour, start_minute_offset, duration_minutes, title, item_kind in templates:
+    for _tpl_id, start_hour, start_minute_offset, duration_minutes, title, item_kind in templates:
         # Compute absolute start/end datetimes
         slot_hour_start = datetime.combine(target_day, time(hour=start_hour))
         slot_hour_end = slot_hour_start + timedelta(hours=1)

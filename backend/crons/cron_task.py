@@ -19,18 +19,21 @@ def create_daily_tasks():
         cur = conn.cursor()
         
         today = _local_today()
-        weekday = today.weekday()
         yesterday = today - timedelta(days=1)
         yesterday_weekday = yesterday.weekday()
 
+        # task_log has one row per (task_id, date) but a task can have several
+        # occurrences per day; aggregate so the log reflects all of them instead
+        # of whichever occurrence happened to be written last.
         cur.execute("""
                     SELECT
                     task_id,
                     date,
-                    position,
-                    completed
+                    MIN(position),
+                    BOOL_AND(completed)
                     FROM task_occurrences
                     WHERE date = %s
+                    GROUP BY task_id, date
                     """, (yesterday,))
         yesterday_rows = cur.fetchall()
         
@@ -63,7 +66,7 @@ def create_daily_tasks():
         for task_id, interval_days, start_date in schedules:
             should_create = False
             
-            if start_date is not None and interval_days is not None:
+            if start_date is not None and interval_days is not None and interval_days > 0:
                 days_since = (today - start_date).days
                 
                 if days_since >= 0 and days_since % interval_days == 0:
@@ -116,7 +119,7 @@ def create_daily_tasks():
                 VALUES (%s, %s, %s, %s, NOW())
             """, ('create_daily_tasks', 'error', 'Database error', str(e)))
             conn.commit()
-        except:
+        except Exception:
             pass
         
         print(f"Database error in create_daily_tasks: {e}")
@@ -133,7 +136,7 @@ def create_daily_tasks():
                 VALUES (%s, %s, %s, %s, NOW())
             """, ('create_daily_tasks', 'error', 'General error', str(e)))
             conn.commit()
-        except:
+        except Exception:
             pass
         
         print(f"Error in create_daily_tasks: {e}")

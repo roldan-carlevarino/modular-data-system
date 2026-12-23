@@ -1,4 +1,3 @@
-const GYM_API_BASE = "https://api-dashboard-production-fc05.up.railway.app/gym";
 
 let gymState = {
   routines: [],
@@ -9,6 +8,7 @@ let gymState = {
 };
 
 // ========== HELPERS ==========
+
 
 function setGymStatus(message, isError = false) {
   const el = document.getElementById("gymStatus");
@@ -29,9 +29,7 @@ function showGymSection(sectionId) {
 
 async function loadRoutines() {
   try {
-    const res = await fetch(`${GYM_API_BASE}/routines`);
-    if (!res.ok) throw new Error("Failed to load routines");
-    gymState.routines = await res.json();
+    gymState.routines = await api.get(`/gym/routines`);
     renderRoutineList();
   } catch (err) {
     console.error(err);
@@ -41,9 +39,7 @@ async function loadRoutines() {
 
 async function loadTodaySession() {
   try {
-    const res = await fetch(`${GYM_API_BASE}/sessions/today`);
-    if (!res.ok) throw new Error("Failed to load today's session");
-    const data = await res.json();
+    const data = await api.get(`/gym/sessions/today`);
     
     if (data.id) {
       gymState.todaySession = data;
@@ -63,9 +59,7 @@ async function loadTodaySession() {
 async function startSession(routineId) {
   setGymStatus("Starting session...");
   try {
-    const res = await fetch(`${GYM_API_BASE}/sessions/today?routine_id=${routineId}`);
-    if (!res.ok) throw new Error("Failed to start session");
-    gymState.todaySession = await res.json();
+    gymState.todaySession = await api.get(`/gym/sessions/today?routine_id=${routineId}`);
     renderSessionView();
     showGymSection("gymSessionView");
     setGymStatus("Session started!");
@@ -80,12 +74,7 @@ async function addExerciseToSession(routineExerciseId) {
   
   setGymStatus("Adding exercise...");
   try {
-    const res = await fetch(`${GYM_API_BASE}/sessions/today/exercises`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ routine_exercise_id: routineExerciseId })
-    });
-    if (!res.ok) throw new Error("Failed to add exercise");
+    await api.post(`/gym/sessions/today/exercises`, { routine_exercise_id: routineExerciseId });
     
     await loadTodaySession();
     setGymStatus("Exercise added!");
@@ -97,9 +86,7 @@ async function addExerciseToSession(routineExerciseId) {
 
 async function loadExerciseSets(exerciseLogId) {
   try {
-    const res = await fetch(`${GYM_API_BASE}/log-exercises/${exerciseLogId}/sets`);
-    if (!res.ok) throw new Error("Failed to load sets");
-    return await res.json();
+    return await api.get(`/gym/log-exercises/${exerciseLogId}/sets`);
   } catch (err) {
     console.error(err);
     setGymStatus("Could not load sets", true);
@@ -110,12 +97,7 @@ async function loadExerciseSets(exerciseLogId) {
 async function saveSet(exerciseLogId, setData) {
   setGymStatus("Saving set...");
   try {
-    const res = await fetch(`${GYM_API_BASE}/log-exercises/${exerciseLogId}/sets`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(setData)
-    });
-    if (!res.ok) throw new Error("Failed to save set");
+    await api.post(`/gym/log-exercises/${exerciseLogId}/sets`, setData);
     setGymStatus("Set saved!");
     return true;
   } catch (err) {
@@ -140,7 +122,7 @@ function renderRoutineList() {
     .filter(r => r.status === "active")
     .map(r => `
       <div class="gym-routine-card" data-routine-id="${r.id}">
-        <span class="routine-name">${r.routine}</span>
+        <span class="routine-name">${escapeHtml(r.routine)}</span>
         <div class="routine-buttons">
           <button class="btn-small btn-view" data-routine-id="${r.id}">View</button>
           <button class="btn-small btn-start" data-routine-id="${r.id}">Start</button>
@@ -166,9 +148,7 @@ function renderRoutineList() {
 async function viewRoutineDetail(routineId) {
   setGymStatus("Loading routine...");
   try {
-    const res = await fetch(`${GYM_API_BASE}/routines/${routineId}`);
-    if (!res.ok) throw new Error("Failed to load routine");
-    const routine = await res.json();
+    const routine = await api.get(`/gym/routines/${routineId}`);
     gymState.selectedRoutine = routine;
     renderRoutineDetail(routine);
     showGymSection("gymRoutineDetail");
@@ -208,8 +188,8 @@ function renderRoutineDetail(routine) {
           html += `
             <div class="gym-exercise-card">
               <div class="exercise-info">
-                <span class="exercise-name">${ex.exercise}</span>
-                <span class="exercise-target">${ex.series}x${ex.reps}</span>
+                <span class="exercise-name">${escapeHtml(ex.exercise)}</span>
+                <span class="exercise-target">${escapeHtml(ex.series)}x${escapeHtml(ex.reps)}</span>
               </div>
             </div>
           `;
@@ -238,10 +218,10 @@ function renderSessionView() {
       exercisesEl.innerHTML = session.exercises.map(ex => `
         <div class="gym-exercise-card" data-log-id="${ex.log_id}">
           <div class="exercise-info">
-            <span class="exercise-name">${ex.exercise}</span>
-            <span class="exercise-target">${ex.target_series}x${ex.target_reps}</span>
+            <span class="exercise-name">${escapeHtml(ex.exercise)}</span>
+            <span class="exercise-target">${escapeHtml(ex.target_series)}x${escapeHtml(ex.target_reps)}</span>
           </div>
-          <button class="btn-small btn-log" data-log-id="${ex.log_id}" data-exercise="${ex.exercise}">Log Sets</button>
+          <button class="btn-small btn-log" data-log-id="${ex.log_id}" data-exercise="${escapeHtml(ex.exercise)}">Log Sets</button>
         </div>
       `).join("");
       
@@ -263,9 +243,7 @@ function renderSessionView() {
 
 async function loadRoutineExercises(routineId, selectEl) {
   try {
-    const res = await fetch(`${GYM_API_BASE}/routines/${routineId}`);
-    if (!res.ok) throw new Error("Failed to load routine");
-    const routine = await res.json();
+    const routine = await api.get(`/gym/routines/${routineId}`);
     
     const addedIds = new Set((gymState.todaySession?.exercises || []).map(e => e.routine_exercise_id));
     const available = routine.exercises.filter(e => !addedIds.has(e.id));
@@ -275,7 +253,7 @@ async function loadRoutineExercises(routineId, selectEl) {
       selectEl.disabled = true;
     } else {
       selectEl.innerHTML = '<option value="">+ Add exercise...</option>' +
-        available.map(e => `<option value="${e.id}">${e.exercise} (${e.series}x${e.reps})</option>`).join("");
+        available.map(e => `<option value="${e.id}">${escapeHtml(e.exercise)} (${escapeHtml(e.series)}x${escapeHtml(e.reps)})</option>`).join("");
       selectEl.disabled = false;
     }
   } catch (err) {
@@ -313,10 +291,10 @@ function renderSets(sets) {
     html += `
       <div class="set-row" data-set-number="${s.set_number}">
         <span class="set-num">${s.set_number}</span>
-        <span>${s.weight || '-'} kg</span>
-        <span>${s.reps || '-'}</span>
-        <span>${s.rir !== null ? s.rir : '-'}</span>
-        <button class="btn-tiny btn-edit-set" data-set="${s.set_number}" data-weight="${s.weight || ''}" data-reps="${s.reps || ''}" data-rir="${s.rir || ''}">Edit</button>
+        <span>${s.weight ?? '-'} kg</span>
+        <span>${s.reps ?? '-'}</span>
+        <span>${s.rir ?? '-'}</span>
+        <button class="btn-tiny btn-edit-set" data-set="${s.set_number}" data-weight="${s.weight ?? ''}" data-reps="${s.reps ?? ''}" data-rir="${s.rir ?? ''}">Edit</button>
       </div>
     `;
   });

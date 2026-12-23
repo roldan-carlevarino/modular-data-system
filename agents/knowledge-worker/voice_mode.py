@@ -71,7 +71,8 @@ CHAT_TOP_K = int(os.environ.get("CHAT_TOP_K", "6"))
 # Mic selection: leave empty to use the system default input device, or set to
 # the device index / name shown by `python -m sounddevice`.
 _dev = os.environ.get("AUDIO_INPUT_DEVICE", "").strip()
-AUDIO_INPUT_DEVICE = (int(_dev) if _dev.lstrip("-").isdigit() else _dev) or None
+# (device index 0 is valid, so do not collapse it to None with `or`).
+AUDIO_INPUT_DEVICE = int(_dev) if _dev.lstrip("-").isdigit() else (_dev or None)
 _IS_MAC = platform.system() == "Darwin"
 SPEAK = os.environ.get("SPEAK", "1" if _IS_MAC else "0") == "1"
 SPEAK_VOICE = os.environ.get("SPEAK_VOICE", "")

@@ -1,7 +1,9 @@
+// LEGACY: not loaded by index.html (superseded by schedule/schedule.js + js/calendar.js).
+// Kept for reference; loading it alongside those would redeclare globals.
 // ---------------- TASKS ----------------
 
-const API_URL = "https://api-dashboard-production-fc05.up.railway.app/task/log/today";
-const API_UPDATE_URL = "https://api-dashboard-production-fc05.up.railway.app/tasks/log/today/status";
+const API_URL = API_BASE + "/task/log/today";
+const API_UPDATE_URL = API_BASE + "/tasks/log/today/status";
 const taskList = document.getElementById("tasks");
 
 // Cargar tareas de hoy

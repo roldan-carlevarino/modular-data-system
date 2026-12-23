@@ -16,7 +16,7 @@ Dashboard visual para analizar el pipeline de adquisiciones, efectividad de outr
 
 ## 📋 Requisitos
 
-- Python 3.8+
+- Python 3.9+
 - pip
 
 ## 💻 Instalación y Ejecución

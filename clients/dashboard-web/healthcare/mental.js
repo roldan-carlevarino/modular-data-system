@@ -2,11 +2,6 @@
 (function() {
   'use strict';
 
-  const MENTAL_API_BASE = "https://api-dashboard-production-fc05.up.railway.app";
-  const MENTAL_TODAY_API = `${MENTAL_API_BASE}/welfare/mental/today`;
-  const MENTAL_LOG_API = `${MENTAL_API_BASE}/welfare/mental/log`;
-  const MENTAL_HISTORY_API = `${MENTAL_API_BASE}/welfare/mental/history`;
-
   let mentalIsUpdating = false;
   let currentEntry = {
     sleep_hours: null,
@@ -78,20 +73,17 @@
 
   async function loadTodayEntry() {
     try {
-      const response = await fetch(MENTAL_TODAY_API);
-      if (!response.ok) {
-        if (response.status === 404) {
-          // No entry today, that's fine
-          return;
-        }
-        throw new Error(`Failed to load mental entry (${response.status})`);
+      let data;
+      try {
+        data = await api.get("/welfare/mental/today");
+      } catch (error) {
+        if (error.status === 404) return; // No entry today, that's fine
+        throw error;
       }
-
-      const data = await response.json();
       if (data) {
         currentEntry = {
-          sleep_hours: data.sleep_hours || null,
-          stress: data.stress || null,
+          sleep_hours: data.sleep_hours ?? null,
+          stress: data.stress ?? null,
           journal_note: data.journal_note || ''
         };
         populateForm();
@@ -103,7 +95,7 @@
   }
 
   function populateForm() {
-    if (currentEntry.sleep_hours) {
+    if (currentEntry.sleep_hours != null) {
       const sleepInput = document.getElementById('sleepHours');
       if (sleepInput) sleepInput.value = currentEntry.sleep_hours;
     }
@@ -126,7 +118,7 @@
     currentEntry.journal_note = journalInput?.value || '';
 
     // Validate - need at least sleep or stress
-    if (!currentEntry.sleep_hours && !currentEntry.stress) {
+    if (currentEntry.sleep_hours == null && !currentEntry.stress) {
       setMentalStatus("Please enter sleep hours or stress level", true);
       return;
     }
@@ -135,22 +127,14 @@
     setMentalStatus("Saving...");
 
     try {
-      const response = await fetch(MENTAL_LOG_API, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(currentEntry)
-      });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(errorText || `Failed to save entry (${response.status})`);
-      }
+      await api.post("/welfare/mental/log", currentEntry);
 
       setMentalStatus("Entry saved ✓");
       updateBtnValue();
+      window.healthIndex?.refresh();
     } catch (error) {
       console.error("Error saving mental entry:", error);
-      setMentalStatus("Could not save entry (API not implemented yet)", true);
+      setMentalStatus("Could not save entry", true);
     } finally {
       mentalIsUpdating = false;
     }
@@ -163,16 +147,11 @@
     container.innerHTML = '<p class="mental-loading">Loading history...</p>';
 
     try {
-      const response = await fetch(`${MENTAL_HISTORY_API}?days=30`);
-      if (!response.ok) {
-        throw new Error(`Failed to load history (${response.status})`);
-      }
-
-      const data = await response.json();
+      const data = await api.get("/welfare/mental/history", { query: { days: 30 } });
       renderHistory(data);
     } catch (error) {
       console.error("Error loading mental history:", error);
-      container.innerHTML = '<p class="mental-empty">History not available (API not implemented yet)</p>';
+      container.innerHTML = '<p class="mental-empty">History not available</p>';
     }
   }
 
@@ -189,16 +168,19 @@
       <div class="mental-history-entry">
         <div class="mental-history-date">${formatDate(entry.date)}</div>
         <div class="mental-history-metrics">
-          <span class="mental-history-metric" title="Sleep">😴 ${entry.sleep_hours || '--'}h</span>
-          <span class="mental-history-metric" title="Stress">😰 ${entry.stress || '--'}/5</span>
+          <span class="mental-history-metric" title="Sleep">😴 ${entry.sleep_hours ?? '--'}h</span>
+          <span class="mental-history-metric" title="Stress">😰 ${entry.stress ?? '--'}/5</span>
         </div>
-        ${entry.journal_note ? `<div class="mental-history-note">${entry.journal_note}</div>` : ''}
+        ${entry.journal_note ? `<div class="mental-history-note">${escapeHtml(entry.journal_note)}</div>` : ''}
       </div>
     `).join('');
   }
 
+
   function formatDate(dateStr) {
-    const date = new Date(dateStr);
+    // Parse 'YYYY-MM-DD' as a local date (Date('YYYY-MM-DD') is UTC midnight)
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr || '');
+    const date = m ? new Date(+m[1], +m[2] - 1, +m[3]) : new Date(dateStr);
     return date.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
   }
 
@@ -223,6 +205,9 @@
       });
       observer.observe(mentalPanel, { attributes: true });
     }
+
+    // Populate the hub button value without waiting for the panel to open
+    loadTodayEntry();
   });
 
   // Expose API globally

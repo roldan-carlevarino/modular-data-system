@@ -136,6 +136,9 @@
       if (typeof window.renderCharts === 'function') {
         try { window.renderCharts(contentDiv); } catch (_) {}
       }
+      if (typeof window.renderExcels === 'function') {
+        try { window.renderExcels(contentDiv); } catch (_) {}
+      }
       // Mermaid
       if (typeof window.mermaid !== 'undefined') {
         contentDiv.querySelectorAll('.mermaid-render').forEach(async (div) => {
@@ -186,6 +189,9 @@
 
     // Esc inside the editor → cancel edit
     if (e.key === 'Escape') {
+      // intel-preview.js handles Esc first (closing the preview) and calls
+      // preventDefault; by then previewOpen is already cleared, so bail here.
+      if (e.defaultPrevented) return;
       const t = e.target;
       if (t && t.classList && t.classList.contains('block-editor')) {
         const block = t.closest('.knowledge-block');

@@ -1,6 +1,5 @@
 
 // RSS Dashboard
-const RSS_API_BASE = "https://api-dashboard-production-fc05.up.railway.app/rss";
 
 const RSS_CATEGORIES = [
   { key: "global",   label: "🌐 Global",   endpoint: "/top-global" },
@@ -20,6 +19,7 @@ const SCORE_COLORS = {
 let rssActiveCategory = "global";
 let rssCache = {};
 let rssLimit = 20;
+let rssRequestSeq = 0; // guards against out-of-order responses when switching tabs quickly
 
 document.addEventListener("DOMContentLoaded", () => {
   const tabContent = document.querySelector('.content.c5');
@@ -54,20 +54,24 @@ async function loadRssCategory(catKey) {
 
   const cacheKey = catKey + '_' + rssLimit;
   if (rssCache[cacheKey]) {
+    rssRequestSeq++; // invalidate any in-flight request for another tab
     renderRssFeed(rssCache[cacheKey]);
     return;
   }
 
   feed.innerHTML = '<div class="rss-loading"><span class="rss-spinner"></span> Loading...</div>';
 
-  const cat = RSS_CATEGORIES.find(c => c.key === catKey);
+  const cat = RSS_CATEGORIES.find(c => c.key === catKey) || RSS_CATEGORIES[0];
+  const seq = ++rssRequestSeq;
   try {
-    const res = await fetch(`${RSS_API_BASE}${cat.endpoint}?limit=${rssLimit}`);
-    const data = await res.json();
+    const data = await api.get(`/rss${cat.endpoint}`, { query: { limit: rssLimit } });
     const articles = data.articles || [];
     rssCache[cacheKey] = articles;
+    if (seq !== rssRequestSeq) return;
     renderRssFeed(articles);
   } catch (e) {
+    if (seq !== rssRequestSeq) return;
+    console.error('RSS load failed:', e);
     feed.innerHTML = '<div class="rss-error">Failed to load articles.</div>';
   }
 }
@@ -85,7 +89,7 @@ function renderRssFeed(articles) {
   articles.forEach((article, idx) => {
     const rank = article.global_rank ?? article.category_rank ?? (idx + 1);
     const date = article.created_at ? formatRssDate(article.created_at) : '';
-    const topCat = article.top_category;
+    const topCat = SCORE_COLORS[article.top_category] ? article.top_category : null;
 
     const card = document.createElement('div');
     card.className = 'rss-card';
@@ -93,9 +97,9 @@ function renderRssFeed(articles) {
     card.innerHTML = `
       <div class="rss-card-rank">#${rank}</div>
       <div class="rss-card-body">
-        <a href="${article.link}" target="_blank" rel="noopener" class="rss-card-title">${article.title}</a>
+        <a href="${rssSafeUrl(article.link)}" target="_blank" rel="noopener" class="rss-card-title">${escapeHtml(article.title || '(untitled)')}</a>
         <div class="rss-card-meta">
-          ${article.source_id ? `<span class="rss-source">${article.source_id}</span>` : ''}
+          ${article.source_id ? `<span class="rss-source">${escapeHtml(article.source_id)}</span>` : ''}
           ${date ? `<span class="rss-date">${date}</span>` : ''}
           ${topCat ? `<span class="rss-top-cat rss-top-cat--${topCat}">${topCat}</span>` : ''}
         </div>
@@ -111,6 +115,13 @@ function renderRssFeed(articles) {
   });
 }
 
+
+// Feed links are remote data: only allow http(s) to avoid javascript: URLs.
+function rssSafeUrl(u) {
+  const v = String(u == null ? '' : u).trim();
+  return /^https?:\/\//i.test(v) ? escapeHtml(v) : '#';
+}
+
 function renderScoreBadge(key, value) {
   if (value == null) return '';
   const v = parseFloat(value);
@@ -124,6 +135,8 @@ function formatRssDate(iso) {
   const d = new Date(iso);
   const now = new Date();
   const diff = Math.floor((now - d) / 1000);
+  if (isNaN(diff)) return '';
+  if (diff < 60)    return 'just now';
   if (diff < 3600)  return `${Math.floor(diff / 60)}m ago`;
   if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
   return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });

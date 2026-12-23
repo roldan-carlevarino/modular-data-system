@@ -50,9 +50,6 @@
     delete textarea.dataset.previewOpen;
   }
 
-  function escapeHtml(s) {
-    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  }
 
   async function renderPreview(textarea) {
     const preview = findOrCreatePreview(textarea);
@@ -129,8 +126,11 @@
   function clickSave(textarea) {
     const block = textarea.closest('.knowledge-block');
     if (!block) return;
-    const editBtn = block.querySelector('.edit-btn');
-    if (editBtn && /save/i.test(editBtn.textContent || '')) editBtn.click();
+    // Both the header Edit button and the hidden hover-edit button
+    // (intel-edit-mode.js) may exist; click whichever is in "Save" state.
+    const editBtn = Array.from(block.querySelectorAll('.edit-btn'))
+      .find(b => /save/i.test(b.textContent || ''));
+    if (editBtn) editBtn.click();
   }
 
   // ────────────────────────────── Per-textarea binding ──────────────

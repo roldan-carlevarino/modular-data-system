@@ -38,6 +38,7 @@ from routers.notes import router as notes_router, migrate as notes_migrate
 
 def _run_migrations():
     """Idempotent schema migrations executed once at startup."""
+    conn = None
     try:
         conn = psycopg2.connect(os.getenv("TASKS_URL"), sslmode="require")
         cur = conn.cursor()
@@ -315,9 +316,11 @@ def _run_migrations():
 
         conn.commit()
         cur.close()
-        conn.close()
     except Exception as e:
         print(f"[migration] warning: {e}")
+    finally:
+        if conn:
+            conn.close()
 
 
 _run_migrations()
@@ -427,12 +430,15 @@ def debug_memory():
 
 @app.get("/health")
 def health():
+    conn = None
     try:
-        conn = psycopg2.connect(os.getenv("TASKS_URL"), sslmode="require")
+        conn = psycopg2.connect(os.getenv("TASKS_URL"), sslmode="require", connect_timeout=5)
         cur = conn.cursor()
         cur.execute("SELECT 1")
         cur.close()
-        conn.close()
         return {"status": "healthy", "database": "connected"}
     except Exception as e:
-        return {"status": "unhealthy", "error": str(e)}
+        return JSONResponse(status_code=503, content={"status": "unhealthy", "error": str(e)})
+    finally:
+        if conn:
+            conn.close()

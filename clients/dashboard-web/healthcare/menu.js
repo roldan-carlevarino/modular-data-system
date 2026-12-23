@@ -1,5 +1,4 @@
 // Menu Module - Healthcare Dashboard
-const MENU_API_BASE = "https://api-dashboard-production-fc05.up.railway.app/menu";
 
 const menuState = {
   todayMenu: null,
@@ -17,15 +16,14 @@ const OCCURRENCE_LABELS = {
 };
 
 function getOccurrenceLabel(occurrence) {
-  return OCCURRENCE_LABELS[occurrence?.toLowerCase()] || occurrence;
+  return OCCURRENCE_LABELS[occurrence?.toLowerCase()] || escapeHtml(occurrence);
 }
+
 
 // Load today's menu with tracking
 async function loadTodayMenu() {
   try {
-    const res = await fetch(`${MENU_API_BASE}/tracking/today`);
-    if (!res.ok) throw new Error("Failed to load today's menu");
-    menuState.tracking = await res.json();
+    menuState.tracking = await api.get("/menu/tracking/today");
     renderTodayMenu();
     updateMenuButton();
   } catch (err) {
@@ -38,10 +36,7 @@ async function loadTodayMenu() {
 // Toggle meal completion
 async function toggleMeal(occurrence) {
   try {
-    const res = await fetch(`${MENU_API_BASE}/tracking/toggle?occurrence=${occurrence}`, {
-      method: 'POST'
-    });
-    if (!res.ok) throw new Error("Failed to toggle meal");
+    await api.post("/menu/tracking/toggle", undefined, { query: { occurrence } });
     
     // Reload to get updated state
     await loadTodayMenu();
@@ -53,9 +48,7 @@ async function toggleMeal(occurrence) {
 // Load full week menu
 async function loadWeekMenu() {
   try {
-    const res = await fetch(`${MENU_API_BASE}/all`);
-    if (!res.ok) throw new Error("Failed to load week menu");
-    const data = await res.json();
+    const data = await api.get("/menu/all");
     menuState.weekMenu = data.menu;
     renderWeekMenu();
   } catch (err) {
@@ -84,12 +77,12 @@ function renderTodayMenu() {
   }
 
   container.innerHTML = data.meals.map(meal => `
-    <div class="menu-meal ${meal.completed ? 'menu-meal--completed' : ''}" data-occurrence="${meal.occurrence}">
-      <button class="menu-meal-toggle" onclick="toggleMeal('${meal.occurrence}')">
+    <div class="menu-meal ${meal.completed ? 'menu-meal--completed' : ''}" data-occurrence="${escapeHtml(meal.occurrence)}">
+      <button class="menu-meal-toggle" type="button">
         ${meal.completed ? '✓' : '○'}
       </button>
       <span class="menu-meal-time">${getOccurrenceLabel(meal.occurrence)}</span>
-      <span class="menu-meal-name">${meal.name}</span>
+      <span class="menu-meal-name">${escapeHtml(meal.name)}</span>
     </div>
   `).join('');
 }
@@ -106,12 +99,12 @@ function renderWeekMenu() {
 
   container.innerHTML = data.map(day => `
     <div class="menu-day">
-      <h4 class="menu-day-title">${day.weekday_name}</h4>
+      <h4 class="menu-day-title">${escapeHtml(day.weekday_name)}</h4>
       <div class="menu-day-meals">
         ${day.meals.length > 0 ? day.meals.map(meal => `
           <div class="menu-meal menu-meal--compact">
             <span class="menu-meal-time">${getOccurrenceLabel(meal.occurrence)}</span>
-            <span class="menu-meal-name">${meal.name}</span>
+            <span class="menu-meal-name">${escapeHtml(meal.name)}</span>
           </div>
         `).join('') : '<p class="menu-empty-day">No meals</p>'}
       </div>
@@ -160,6 +153,12 @@ function switchMenuView(view) {
 document.addEventListener("DOMContentLoaded", () => {
   // Load today's menu on page load
   loadTodayMenu();
+
+  document.getElementById("menuTodayList")?.addEventListener("click", (e) => {
+    const toggle = e.target.closest(".menu-meal-toggle");
+    const meal = toggle?.closest(".menu-meal");
+    if (meal?.dataset.occurrence) toggleMeal(meal.dataset.occurrence);
+  });
 
   // Tab switching
   document.querySelectorAll(".menu-tab").forEach(tab => {

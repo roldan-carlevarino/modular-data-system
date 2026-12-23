@@ -1,7 +1,3 @@
-const API = "https://api-dashboard-production-fc05.up.railway.app/tasks/today";
-const API_CHECKBOX = "https://api-dashboard-production-fc05.up.railway.app/tasks/today/checkbox";
-const API_MOVE = "https://api-dashboard-production-fc05.up.railway.app/tasks/today/move";
-const API_REFRESH = "https://api-dashboard-production-fc05.up.railway.app/tasks/today/refresh_occurrences";
 const taskList = document.getElementById("task");
 
 let draggedTask = null;
@@ -15,9 +11,10 @@ const OccurrenceSections = {
 Object.values(OccurrenceSections).forEach(section => taskList.appendChild(section));
 
 function getOccurrence() {
+    // Keep in sync with backend tasks._current_occurrence_by_hour
     const hour = new Date().getHours();
-    if (hour >= 5 && hour < 12) return "morning";
-    if (hour >= 12 && hour < 18) return "afternoon";
+    if (hour < 12) return "morning";
+    if (hour < 18) return "afternoon";
     return "evening";
 }
 
@@ -110,8 +107,12 @@ function renderTask(task) {
         updateTaskCheckbox(task.occurrences_id, completed);
     });
 
-    const context = task.day_context; 
-    OccurrenceSections[context].querySelector("ul").appendChild(li);
+    const section = OccurrenceSections[task.day_context];
+    if (!section) {
+        console.warn("Unknown task occurrence:", task.day_context, task);
+        return;
+    }
+    section.querySelector("ul").appendChild(li);
 }
 
 function showOccurrenceTasks(activeContext) {
@@ -129,17 +130,12 @@ function showOccurrenceTasks(activeContext) {
 
 // Función para refrescar occurrences y luego cargar tasks
 function loadTasks() {
-  return fetch(API_REFRESH, { method: "POST" })
-    .then(res => res.json())
+  return api.post("/tasks/today/refresh_occurrences")
     .catch(err => {
       console.warn("Refresh occurrences warning:", err);
       // Continuar aunque falle el refresh
     })
-    .then(() => fetch(API))
-    .then(res => {
-      if (!res.ok) throw new Error("Error loading tasks");
-      return res.json();
-    })
+    .then(() => api.get("/tasks/today"))
     .then(tasks => {
       renderTasks(tasks);
       const activeContext = getOccurrence();
@@ -147,16 +143,21 @@ function loadTasks() {
     });
 }
 
+function reloadTasksWithoutRefresh() {
+    return api.get("/tasks/today")
+        .then(tasks => {
+            renderTasks(tasks);
+            showOccurrenceTasks(getOccurrence());
+        })
+        .catch(err => console.error("Error reloading tasks", err));
+}
+
 // Cargar tasks al inicio
-loadTasks();
+loadTasks().catch(err => console.error("Error loading tasks", err));
 
 
 function updateTaskCheckbox(taskId, completed) {
-  fetch(API_CHECKBOX, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ occurrences_id: taskId, completed })
-  })
+  api.post("/tasks/today/checkbox", { occurrences_id: taskId, completed })
   .then(() => {
     // Refrescar occurrences después de completar una tarea
     // (por si hay tareas que deben moverse)
@@ -164,6 +165,8 @@ function updateTaskCheckbox(taskId, completed) {
   })
   .catch(err => {
     console.error("Error updating task", err);
+    // Restore the server state after an optimistic toggle failed
+    reloadTasksWithoutRefresh();
   });
 }
 
@@ -216,8 +219,11 @@ function handleDrop(e) {
     } else {
         // Drop entre elementos
         after_id = parseInt(afterElement.dataset.taskId);
-        const prevElement = afterElement.previousElementSibling;
-        if (prevElement && prevElement.classList.contains('task-item') && !prevElement.classList.contains('dragging')) {
+        let prevElement = afterElement.previousElementSibling;
+        while (prevElement && prevElement.classList.contains('dragging')) {
+            prevElement = prevElement.previousElementSibling;
+        }
+        if (prevElement && prevElement.classList.contains('task-item')) {
             before_id = parseInt(prevElement.dataset.taskId);
         }
     }
@@ -252,35 +258,12 @@ function getDragAfterElement(container, y) {
 }
 
 function moveTask(payload) {
-    fetch(API_MOVE, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-    })
-    .then(res => {
-        if (!res.ok) throw new Error("Move failed");
-        return res.json();
-    })
-    .then(() => {
-
-        fetch(API)
-            .then(res => res.json())
-            .then(tasks => {
-                renderTasks(tasks);
-                const activeContext = getOccurrence();
-                showOccurrenceTasks(activeContext);
-            });
-    })
+    api.patch("/tasks/today/move", payload)
+    .then(() => reloadTasksWithoutRefresh())
     .catch(err => {
         console.error("Error moving task", err);
         // Recargar en caso de error para restaurar estado
-        fetch(API)
-            .then(res => res.json())
-            .then(tasks => {
-                renderTasks(tasks);
-                const activeContext = getOccurrence();
-                showOccurrenceTasks(activeContext);
-            });
+        reloadTasksWithoutRefresh();
     });
 }
 

@@ -1,6 +1,6 @@
 /* Careers tab — kanban pipeline tracker (IIFE module) */
 (() => {
-    const API = "https://api-dashboard-production-fc05.up.railway.app";
+    const API = API_BASE;
 
     // Canonical kanban columns
     const STATUSES = [
@@ -405,7 +405,7 @@
                 <div class="careers__card-meta">
                     ${it.location ? `<span>📍 ${escapeHtml(it.location)}</span>` : ""}
                     ${it.applied_at ? `<span>✉ ${it.applied_at}</span>` : ""}
-                    ${it.url ? `<a href="${escapeAttr(it.url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">↗</a>` : ""}
+                    ${it.url ? `<a href="${safeUrl(it.url)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">↗</a>` : ""}
                 </div>
             </article>
         `;
@@ -476,7 +476,10 @@
     }
 
     // ---- Drawer (read view + timeline) ----
+    let drawerHideTimer = null;
+
     async function openDrawer(id) {
+        clearTimeout(drawerHideTimer);
         state.viewing = id;
         state.events = [];
         state.contacts = [];
@@ -488,12 +491,14 @@
                 api(`/careers/${id}/events`),
                 api(`/careers/${id}/contacts`),
             ]);
+            if (state.viewing !== id) return; // drawer switched/closed meanwhile
             state.events = events;
             state.contacts = contacts;
             renderDrawer();
         } catch (e) {
-            $("careerDrawerBody").innerHTML +=
-                `<div class="careers__error">Load failed: ${escapeHtml(e.message)}</div>`;
+            if (state.viewing !== id) return;
+            $("careerDrawerBody").insertAdjacentHTML("beforeend",
+                `<div class="careers__error">Load failed: ${escapeHtml(e.message)}</div>`);
         }
     }
 
@@ -502,7 +507,8 @@
         state.viewing = null;
         state.events = [];
         state.contacts = [];
-        setTimeout(() => { $("careerDrawer").style.display = "none"; }, 180);
+        clearTimeout(drawerHideTimer);
+        drawerHideTimer = setTimeout(() => { $("careerDrawer").style.display = "none"; }, 180);
     }
 
     function renderDrawer() {
@@ -529,7 +535,7 @@
         if (it.source) meta.push(`<span>via ${escapeHtml(it.source)}</span>`);
 
         const links = it.url
-            ? `<div class="careers__drawer-links"><a href="${escapeAttr(it.url)}" target="_blank" rel="noopener">Open job posting ↗</a></div>`
+            ? `<div class="careers__drawer-links"><a href="${safeUrl(it.url)}" target="_blank" rel="noopener">Open job posting ↗</a></div>`
             : "";
 
         const notes = it.notes
@@ -605,9 +611,9 @@
         const rel = RELATIONSHIP_LABELS[c.relationship] || c.relationship;
         const lines = [];
         if (c.role) lines.push(escapeHtml(c.role));
-        if (c.email) lines.push(`<a href="mailto:${escapeAttr(c.email)}">${escapeHtml(c.email)}</a>`);
-        if (c.phone) lines.push(`<a href="tel:${escapeAttr(c.phone)}">${escapeHtml(c.phone)}</a>`);
-        if (c.linkedin) lines.push(`<a href="${escapeAttr(c.linkedin)}" target="_blank" rel="noopener">LinkedIn ↗</a>`);
+        if (c.email) lines.push(`<a href="mailto:${escapeHtml(c.email)}">${escapeHtml(c.email)}</a>`);
+        if (c.phone) lines.push(`<a href="tel:${escapeHtml(c.phone)}">${escapeHtml(c.phone)}</a>`);
+        if (c.linkedin) lines.push(`<a href="${safeUrl(c.linkedin)}" target="_blank" rel="noopener">LinkedIn ↗</a>`);
         const meta = lines.length ? `<div class="careers__contact-meta">${lines.join(" · ")}</div>` : "";
         const notes = c.notes ? `<div class="careers__contact-notes">${escapeHtml(c.notes)}</div>` : "";
         return `
@@ -829,6 +835,8 @@
             loadSources();
             loadOpportunities();
             loadDiscoverStatus();
+        } else if (view === "discover") {
+            scheduleOppPoll(); // resume auto-refresh paused while away from this view
         }
     }
 
@@ -903,7 +911,7 @@
             `<button type="button" class="careers__tag-chip ${!cur ? "is-active" : ""}" data-tag="">all</button>`,
             ...tags.map((t) =>
                 `<button type="button" class="careers__tag-chip ${cur === t.tag ? "is-active" : ""}"
-                         data-tag="${escapeAttr(t.tag)}">#${escapeHtml(t.tag)} <em>${t.n}</em></button>`),
+                         data-tag="${escapeHtml(t.tag)}">#${escapeHtml(t.tag)} <em>${t.n}</em></button>`),
         ].join("");
         $("careerPersonTags").innerHTML = html;
         $("careerPersonTags").querySelectorAll(".careers__tag-chip").forEach((b) => {
@@ -931,13 +939,14 @@
     }
 
     function renderPersonCard(p) {
-        const stars = "★".repeat(p.interest) + "☆".repeat(3 - p.interest);
+        const interest = Math.max(0, Math.min(3, parseInt(p.interest, 10) || 0));
+        const stars = "★".repeat(interest) + "☆".repeat(3 - interest);
         const tags = (p.tags || []).map((t) =>
             `<span class="careers__person-tag">#${escapeHtml(t)}</span>`).join("");
         const links = [];
-        if (p.linkedin) links.push(`<a href="${escapeAttr(p.linkedin)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">in ↗</a>`);
-        if (p.website) links.push(`<a href="${escapeAttr(p.website)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">site ↗</a>`);
-        if (p.email) links.push(`<a href="mailto:${escapeAttr(p.email)}" onclick="event.stopPropagation()">✉</a>`);
+        if (p.linkedin) links.push(`<a href="${safeUrl(p.linkedin)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">in ↗</a>`);
+        if (p.website) links.push(`<a href="${safeUrl(p.website)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">site ↗</a>`);
+        if (p.email) links.push(`<a href="mailto:${escapeHtml(p.email)}" onclick="event.stopPropagation()">✉</a>`);
         return `
             <article class="careers__person" data-id="${p.id}">
                 <header class="careers__person-head">
@@ -1346,7 +1355,7 @@
                     <div class="careers__opp-actions">
                         <button class="careers__btn careers__btn--primary" data-act="promote">Add to pipeline</button>
                         <button class="careers__btn" data-act="dismiss">Dismiss</button>
-                        ${o.url ? `<a class="careers__btn careers__btn--ghost" href="${escapeAttr(o.url)}" target="_blank" rel="noopener">View posting ↗</a>` : ""}
+                        ${o.url ? `<a class="careers__btn careers__btn--ghost" href="${safeUrl(o.url)}" target="_blank" rel="noopener">View posting ↗</a>` : ""}
                     </div>
                 </div>
             </article>`;
@@ -1381,12 +1390,6 @@
     }
 
     // ---- Utils ----
-    function escapeHtml(s) {
-        return String(s == null ? "" : s)
-            .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-            .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-    }
-    function escapeAttr(s) { return escapeHtml(s); }
 
     if (document.readyState === "loading") {
         document.addEventListener("DOMContentLoaded", init);

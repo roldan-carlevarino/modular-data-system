@@ -47,6 +47,24 @@ static bool begin_http(HTTPClient &http, const String &url) {
     return http.begin(url);
 }
 
+// Escape a value for embedding inside a JSON string literal.
+static String json_escape(const String &value) {
+    String out;
+    out.reserve(value.length() + 8);
+    for (size_t i = 0; i < value.length(); ++i) {
+        const char c = value[i];
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += c;
+        } else if (static_cast<unsigned char>(c) < 0x20) {
+            out += ' ';
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
 // x-www-form-urlencode a single field value (login uses OAuth2 form encoding).
 static String url_encode(const String &value) {
     String out;
@@ -122,11 +140,16 @@ bool api_login() {
     return false;
 }
 
-// Attach the bearer token (logging in first if we don't have one yet).
-static void attach_auth(HTTPClient &http) {
+// Log in before opening the request so api_login() never runs while another
+// HTTPClient holds the shared TLS client (begin_http reuses a static one).
+static void ensure_auth_token() {
     if (auth_token.length() == 0) {
         api_login();
     }
+}
+
+// Attach the cached bearer token. Must be called after begin(), which clears headers.
+static void attach_auth(HTTPClient &http) {
     if (auth_token.length() > 0) {
         http.addHeader("Authorization", "Bearer " + auth_token);
     }
@@ -143,6 +166,7 @@ static bool post_json(const String &path, const String &json_body) {
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         yield(); // Feed watchdog before blocking call
+        ensure_auth_token();
 
         HTTPClient http;
         http.setTimeout(4000); // Reduced timeout
@@ -195,6 +219,7 @@ static String get_json(const String &path) {
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         yield(); // Feed watchdog before blocking call
+        ensure_auth_token();
 
         HTTPClient http;
         http.setTimeout(4000); // Reduced timeout
@@ -249,6 +274,7 @@ static bool post_action(const String &path) {
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         yield(); // Feed watchdog before blocking call
+        ensure_auth_token();
 
         HTTPClient http;
         http.setTimeout(4000); // Reduced timeout
@@ -330,7 +356,7 @@ bool add_water_intake(int water_increase, const String &water_event) {
     }
 
     const String body = String("{\"water_increase\":") + String(water_increase)
-                        + String(",\"water_event\":\"") + water_event + String("\"}");
+                        + String(",\"water_event\":\"") + json_escape(water_event) + String("\"}");
     return post_json("/water/drink", body);
 }
 
@@ -384,6 +410,6 @@ String get_shopping_list_json() {
 }
 
 bool delete_shopping_item(const String &item) {
-    const String body = String("{\"items\":[\"") + item + String("\"]}");
+    const String body = String("{\"items\":[\"") + json_escape(item) + String("\"]}");
     return post_json("/shopping/delete_list", body);
 }

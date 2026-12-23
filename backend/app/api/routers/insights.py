@@ -9,12 +9,12 @@ the model to phrase an answer grounded in real numbers.
 
 import os
 import re
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 
 import psycopg2
 from fastapi import APIRouter, HTTPException, Query
 
-from routers.tz import local_now, local_today
+from routers.tz import LOCAL_TZ, local_now, local_today
 
 router: APIRouter = APIRouter(prefix="/insights", tags=["Insights"])
 __all__ = ["router"]
@@ -67,6 +67,19 @@ def _route(q):
 
 def _get_conn():
     return psycopg2.connect(os.getenv("TASKS_URL"), sslmode="require")
+
+
+def _local_midnight(d):
+    """Aware local midnight for `d`, for comparisons against TIMESTAMPTZ
+    columns (a bare date would be cast at the DB session's timezone)."""
+    return datetime.combine(d, time.min, tzinfo=LOCAL_TZ)
+
+
+def _local_date(dt):
+    """Calendar date of `dt` in local time (aware values are converted)."""
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(LOCAL_TZ)
+    return dt.date()
 
 
 def _fmt_num(n, decimals=0):
@@ -156,8 +169,17 @@ def _gym_summary(cur, since, period_days):
 # Weight                                                                      #
 # --------------------------------------------------------------------------- #
 
+def _kg(x):
+    """weight_log.weight is NUMERIC(5,1) -> Decimal; keep one decimal."""
+    return round(float(x), 1) if x is not None else None
+
+
 def _weight_summary(cur, since, period_days):
-    cur.execute("SELECT weight, date FROM weight_log ORDER BY date DESC LIMIT 1")
+    # Several rows per day can exist: break ties by insertion time.
+    cur.execute(
+        "SELECT weight, date FROM weight_log "
+        "ORDER BY date DESC, created_at DESC LIMIT 1"
+    )
     latest = cur.fetchone()
 
     cur.execute(
@@ -168,35 +190,36 @@ def _weight_summary(cur, since, period_days):
     w_min, w_max, w_avg, n = cur.fetchone()
 
     cur.execute(
-        "SELECT weight, date FROM weight_log WHERE date >= %s ORDER BY date ASC LIMIT 1",
+        "SELECT weight, date FROM weight_log WHERE date >= %s "
+        "ORDER BY date ASC, created_at ASC LIMIT 1",
         (since,),
     )
     earliest = cur.fetchone()
 
     data = {
-        "current": int(latest[0]) if latest else None,
+        "current": _kg(latest[0]) if latest else None,
         "current_date": latest[1].isoformat() if latest else None,
-        "min": int(w_min) if w_min is not None else None,
-        "max": int(w_max) if w_max is not None else None,
-        "avg": round(float(w_avg), 1) if w_avg is not None else None,
+        "min": _kg(w_min),
+        "max": _kg(w_max),
+        "avg": _kg(w_avg),
         "measurements": n or 0,
-        "start": int(earliest[0]) if earliest else None,
+        "start": _kg(earliest[0]) if earliest else None,
     }
 
-    if not latest:
+    if not latest or data["current"] is None:
         return "No hay registros de peso.", data
 
-    parts = [f"Peso actual: {data['current']} kg (medido {data['current_date']})."]
-    if earliest and earliest[0] is not None:
-        delta = data["current"] - int(earliest[0])
+    parts = [f"Peso actual: {_fmt_num(data['current'], 1)} kg (medido {data['current_date']})."]
+    if data["start"] is not None:
+        delta = round(data["current"] - data["start"], 1)
         sign = "+" if delta > 0 else ""
         parts.append(
-            f"Hace {period_days} días: {int(earliest[0])} kg "
-            f"({sign}{delta} kg en el periodo)."
+            f"Hace {period_days} días: {_fmt_num(data['start'], 1)} kg "
+            f"({sign}{_fmt_num(delta, 1)} kg en el periodo)."
         )
     if w_min is not None and n:
         parts.append(
-            f"Rango: {int(w_min)}–{int(w_max)} kg, media {_fmt_num(w_avg, 1)} kg, "
+            f"Rango: {_fmt_num(w_min, 1)}–{_fmt_num(w_max, 1)} kg, media {_fmt_num(w_avg, 1)} kg, "
             f"{n} {'medición' if n == 1 else 'mediciones'}."
         )
     return " ".join(parts), data
@@ -438,7 +461,7 @@ def _focus_summary(cur, since, period_days):
         f"en {study_blocks} bloques de estudio."
     )
     if last_start:
-        days_since = (local_today() - last_start.date()).days
+        days_since = (local_today() - _local_date(last_start)).days
         if days_since == 0:
             parts.append("Última sesión: hoy.")
         elif days_since == 1:
@@ -466,7 +489,7 @@ def _math_summary(cur, since, period_days):
         FROM math_session
         WHERE started_at >= %s
         """,
-        (since,),
+        (_local_midnight(since),),
     )
     n_sessions, correct, wrong, dur_s, avg_spm, avg_lat, last_at = cur.fetchone()
     n_sessions = n_sessions or 0
@@ -798,7 +821,7 @@ def _build_summary(domain, period_days):
 
 @router.get("/summary")
 def personal_summary(
-    domain: str = Query(..., description="One of: gym, weight, water, schedule"),
+    domain: str = Query(..., description=f"One of: {', '.join(sorted(VALID_DOMAINS))}"),
     period_days: int = Query(DEFAULT_PERIOD_DAYS, ge=1, le=MAX_PERIOD_DAYS),
 ):
     """Return a real-time aggregate summary of a personal-data domain over the

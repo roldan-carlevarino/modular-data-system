@@ -14,17 +14,21 @@ A personal operating system built from scratch to manage daily-powered data. Thi
 
 ```
 modular-data-system/
-├── agents/                 # Hardware device integrations
-│   └── t-watch/            # LilyGo T-Watch smartwatch agent
+├── agents/                 # Devices and local workers that talk to the API
+│   ├── t-watch/            # LilyGo T-Watch smartwatch firmware
+│   ├── t-watch-ultra/      # LilyGo T-Watch Ultra firmware
+│   ├── knowledge-worker/   # Local worker for the knowledge engine (LLM jobs, voice mode)
+│   └── voice/              # Voice assistant (Whisper + knowledge chat)
 ├── backend/
 │   ├── app/api/            # FastAPI REST API
-│   │   ├── main.py         # Application entry point
-│   │   └── routers/        # API route modules
-│   └── crons/              # Scheduled background tasks
+│   │   ├── main.py         # Application entry point + startup migrations
+│   │   ├── routers/        # API route modules
+│   │   └── tests/          # Unit tests
+│   └── crons/              # Scheduled background tasks (dispatcher.py)
 ├── clients/
-│   └── dashboard-web/      # Web dashboard frontend
-├── docs/                   # Documentation
-└── infra/                  # Infrastructure configuration
+│   └── dashboard-web/      # Web dashboard frontend (deployed to GitHub Pages)
+├── dashboard_search_fund/  # Standalone search-fund dashboard prototype
+└── docs/                   # Documentation (e.g. notes-api.md)
 ```
 
 ## Features
@@ -47,20 +51,36 @@ modular-data-system/
 | **Weight** | Weight tracking |
 | **Menu** | Meal planning |
 | **Media** | Media management |
-| **Plaza** | Social/community features |
-| **Welfare** | Wellness tracking |
+| **Plaza** | Social/community features (Pando pet) |
+| **Welfare** | Wellness index and mental health log |
+| **Calendar Template** | Weekly recurring calendar template |
+| **Math Trainer** | Mental arithmetic practice and analytics |
+| **Library** | Papers, books, competitions and websites (mini-Zotero) |
+| **Careers** | Applications tracker, contacts and opportunity discovery |
+| **Graph** | Graph view of projects, collections and knowledge |
+| **Insights** | Cross-module summaries |
+| **Knowledge Engine** | Documents, concepts, embeddings and chat (`/kn`) |
+| **Notes** | Profile-scoped sticky notes (see `docs/notes-api.md`) |
 
 ### Scheduled Jobs (Crons)
+
+Run through `backend/crons/dispatcher.py`:
 
 - **Daily Tasks**: Auto-generates recurring tasks
 - **Calendar Templates**: Creates daily calendar entries
 - **RSS Feeds**: Processes and updates RSS feeds
+- **Career Opportunities**: Fetches and scores new opportunities
+
+Also available as standalone scripts:
+
 - **Gym**: Gym-related scheduled tasks
 - **Water**: Water intake reminders
 
 ### Hardware Agents
 
-- **T-Watch**: LilyGo T-Watch smartwatch integration with WiFi sync and battery saver mode
+- **T-Watch / T-Watch Ultra**: LilyGo smartwatch integration with WiFi sync and battery saver mode. Copy `secrets.example.h` to `secrets.h` (git-ignored) and fill in your credentials.
+- **Knowledge worker**: Processes knowledge-engine jobs locally
+- **Voice assistant**: Local speech interface to the knowledge chat
 
 ## Getting Started
 
@@ -68,7 +88,6 @@ modular-data-system/
 
 - Python 3.10+
 - PostgreSQL
-- Node.js (for frontend development)
 
 ### Backend Setup
 
@@ -100,7 +119,15 @@ modular-data-system/
    cd clients/dashboard-web
    ```
 
-2. Open `index.html` in a browser or serve with a local server.
+2. Open `index.html` in a browser or serve with a local server (e.g. `python3 -m http.server`).
+
+The API base URL lives in `core/config.js` (defaults to the Railway deployment). To point the
+dashboard at a local backend, open it with `?api=http://localhost:8000` (remembered in
+localStorage); `?api=default` switches back to production.
+
+Shared helpers in `core/utils.js`: `escapeHtml`, `safeUrl`, the `api` request helper
+(`api.get/post/put/patch/delete`), `visibleInterval` (polling paused while the tab is hidden)
+and `loadScript` (on-demand loading of heavy libraries).
 
 ## API Documentation
 
@@ -108,19 +135,38 @@ Once the backend is running, visit:
 - Swagger UI: `http://localhost:8000/docs`
 - ReDoc: `http://localhost:8000/redoc`
 
+### Tests
+
+```bash
+cd backend/app/api
+python -m unittest discover tests
+```
+
 ## Environment Variables
 
 | Variable | Description |
 |----------|-------------|
-| `DATABASE_URL` | PostgreSQL connection string |
-| `JWT_SECRET` | Secret key for JWT tokens |
+| `TASKS_URL` | PostgreSQL connection string (used by the API and crons) |
+| `JWT_SECRET` | Secret key for JWT tokens (if unset, a random per-process secret is used) |
+| `AUTH_USERNAME` | Admin username |
+| `AUTH_PASSWORD_HASH` | bcrypt hash of the admin password |
+| `DEMO_USERNAME` | Read-only demo user (default `demo`, no password) |
 | `B2_KEY_ID` | Backblaze B2 key ID (for media storage) |
 | `B2_APPLICATION_KEY` | Backblaze B2 application key |
+| `B2_BUCKET_NAME` | Backblaze B2 bucket name |
+| `B2_BUCKET_ID` | Backblaze B2 bucket ID (optional, needed for restricted keys) |
 | `OPENAI_API_KEY` | OpenAI API key (optional, for AI features) |
+| `CALENDAR_DAY_START_HOUR` / `CALENDAR_DAY_END_HOUR` | Working day window (default 5 / 21) |
+| `CALENDAR_AFTERNOON_HOUR` / `CALENDAR_EVENING_HOUR` | Franja cut-offs (default 12 / 17) |
+| `CALENDAR_TASK_COST_MIN` | Estimated minutes per pending task (default 20) |
+| `DISCOVER_MAX_COMPANIES` / `DISCOVER_BUDGET_SEC` | Limits for careers source discovery |
+
+See `backend/app/api/.env.example` for a template.
 
 ## Deployment
 
-The project is configured for Railway deployment. See `Procfile` in the API directory for the production start command.
+- **API**: Railway (see `Procfile` / `railway.json` in `backend/app/api`).
+- **Dashboard**: GitHub Pages, deployed from `clients/dashboard-web` on every push to `main` (`.github/workflows/pages.yml`).
 
 ## License
 

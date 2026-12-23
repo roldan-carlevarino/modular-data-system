@@ -1228,13 +1228,30 @@
   text-transform: none;
 }
 /* Clear hierarchy: h1 > h2 > h3 > h4 (theme colours, so it works in every theme) */
-.block-content h1 { font-size: 1.5rem; font-weight: 700; margin: 1.6em 0 0.6em; padding-bottom: 0.25em; border-bottom: 1px solid var(--border-color); }
+.block-content h1 { font-size: 1.5rem; font-weight: 700; margin: 1.6em 0 0.6em; }
 .block-content h2 { font-size: 1.25rem; margin: 1.5em 0 0.5em; }
 .block-content h3 { font-size: 1.08rem; margin: 1.3em 0 0.4em; }
 .block-content h4,
 .block-content h5,
 .block-content h6 { font-size: 0.95rem; margin: 1.1em 0 0.3em; color: var(--text-secondary); }
 .block-content > :is(h1, h2, h3, h4, h5, h6):first-child { margin-top: 0; }
+
+/* Highlighter-style marker behind the lower part of headings: thicker and more
+   saturated the higher the level. An underline (not a background) so it follows
+   each wrapped line and only spans the text. Uses the theme accent colour. */
+.block-content :is(h1, h2, h3, h4),
+.knowledge-block .block-header .block-title {
+  text-decoration-line: underline;
+  text-decoration-skip-ink: none;
+  text-decoration-color: color-mix(in srgb, var(--accent-primary) var(--hl-strength), transparent);
+  text-decoration-thickness: var(--hl-thickness);
+  text-underline-offset: var(--hl-offset);
+}
+.block-content h1,
+.knowledge-block .block-header .block-title { --hl-strength: 45%; --hl-thickness: 0.42em; --hl-offset: -0.26em; }
+.block-content h2 { --hl-strength: 35%; --hl-thickness: 0.36em; --hl-offset: -0.22em; }
+.block-content h3 { --hl-strength: 26%; --hl-thickness: 0.3em;  --hl-offset: -0.18em; }
+.block-content h4 { --hl-strength: 18%; --hl-thickness: 0.24em; --hl-offset: -0.14em; }
 
 .block-content ul,
 .block-content ol {

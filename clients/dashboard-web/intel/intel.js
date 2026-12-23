@@ -1467,6 +1467,9 @@ function contentToHtml(text) {
     html = protected_.replace(/\n/g, '<br>');
   }
 
+  // 2b. [[Concept]] links (math is still in placeholders here, code is skipped)
+  html = renderConceptLinks(html);
+
   // 3. Restore math expressions.
   // Escape &, <, > so the browser doesn't interpret things like `i_1<i_2` or
   // `<\cdots` as HTML tags when we set innerHTML. KaTeX walks DOM text nodes,
@@ -1504,6 +1507,44 @@ function contentToHtml(text) {
 
   return html;
 }
+
+// [[Concept]] / [[Concept|label]] → link that opens that concept in Intel.
+// Text inside <pre>/<code> is left untouched.
+function renderConceptLinks(html) {
+  if (!html.includes('[[')) return html;
+  const decoder = document.createElement('textarea');
+  const decode = (s) => { decoder.innerHTML = s; return decoder.value; };
+  const byName = new Map((Array.isArray(cachedConcepts) ? cachedConcepts : [])
+    .map(c => [String(c.name).trim().toLowerCase(), c]));
+  return html.split(/(<pre[\s\S]*?<\/pre>|<code[\s\S]*?<\/code>)/).map((part, i) => (i % 2) ? part :
+    part.replace(/\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (_, rawName, rawLabel) => {
+      const name = decode(rawName).trim();
+      const text = escapeHtml(rawLabel ? decode(rawLabel).trim() : name);
+      const concept = byName.get(name.toLowerCase());
+      return concept
+        ? `<a class="concept-link" href="#" data-concept-id="${escapeHtml(concept.id)}" title="Open concept: ${escapeHtml(concept.name)}">${text}</a>`
+        : `<a class="concept-link concept-link--missing" title="Concept not found: ${escapeHtml(name)}">${text}</a>`;
+    })
+  ).join('');
+}
+
+document.addEventListener('click', (e) => {
+  const link = e.target.closest && e.target.closest('a.concept-link');
+  if (!link) return;
+  e.preventDefault();
+  // Don't navigate away from a block that is being edited
+  if (link.closest('.block-live-preview') || !link.dataset.conceptId) return;
+  const id = link.dataset.conceptId;
+  const item = document.querySelector(`.concept-item[data-concept-id="${CSS.escape(id)}"]`);
+  const nameEl = item && item.querySelector(':scope > .concept-name');
+  if (nameEl) {
+    if (!item.classList.contains('active')) nameEl.click();
+    item.scrollIntoView({ block: 'nearest' });
+  } else {
+    knowledgeState.concept_id = Number(id);
+    fetchKnowledge();
+  }
+});
 
 async function renderKnowledge(blocks) {
   const viewer = document.getElementById('knowledgeViewer');

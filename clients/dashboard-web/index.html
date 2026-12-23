@@ -72,6 +72,7 @@
   <script defer src="intel/intel-edit-mode.js"></script>
   <script defer src="intel/intel-resizer.js"></script>
   <script defer src="intel/intel-add-modal.js"></script>
+  <script defer src="intel/intel-editor.js"></script>
   <script defer src="rss/rss.js"></script>
   <script defer src="math/math.js"></script>
   <script defer src="library/library.js"></script>
@@ -551,8 +552,20 @@
                 <li><kbd>Ctrl</kbd>+<kbd>E</kbd><span>Edit the block under the mouse cursor</span></li>
                 <li><kbd>Ctrl</kbd>+<kbd>S</kbd><span>Save the block currently being edited</span></li>
                 <li><kbd>Ctrl</kbd>+<kbd>E</kbd><span>(while editing) Save and exit</span></li>
-                <li><kbd>Esc</kbd><span>Cancel edit and discard changes</span></li>
-                <li><kbd>Ctrl</kbd>+<kbd>Enter</kbd><span>Toggle live preview of the current block</span></li>
+                <li><kbd>Esc</kbd><span>Close the preview, then cancel edit and discard changes</span></li>
+                <li><kbd>Ctrl</kbd>+<kbd>Enter</kbd><span>Refresh / open the live preview (opens automatically; × keeps it closed)</span></li>
+              </ul>
+            </article>
+
+            <article class="cheatsheet-group">
+              <h3>Intel — editor autocomplete</h3>
+              <ul class="cheatsheet-list">
+                <li><kbd>\fr</kbd><span>LaTeX commands with tab stops (\frac, \begin{cases}, \mathbb…)</span></li>
+                <li><kbd>/</kbd><span>Templates: /math /align /matrix /table /mermaid /chart /excel…</span></li>
+                <li><kbd>[[</kbd><span>Link to a concept (rendered as a clickable link)</span></li>
+                <li><kbd>Tab</kbd><span>Jump to the next placeholder of a snippet</span></li>
+                <li><kbd>$</kbd><span>Auto-pairs math; <kbd>$</kbd> again inside → display math $$ $$</span></li>
+                <li><kbd>Ctrl</kbd>+<kbd>F</kbd><span>Search / replace inside the editor</span></li>
               </ul>
             </article>
 

@@ -125,6 +125,13 @@ The API base URL lives in `core/config.js` (defaults to the Railway deployment).
 dashboard at a local backend, open it with `?api=http://localhost:8000` (remembered in
 localStorage); `?api=default` switches back to production.
 
+Intel's text editors use CodeMirror 6 (`intel/intel-editor.js`) with LaTeX / `/template` /
+`[[concept]]` autocomplete. The library is vendored as a prebuilt bundle in
+`vendor/codemirror/codemirror.bundle.js` (no build step needed to run the dashboard); to update
+CodeMirror, bump the versions in `vendor/codemirror/package.json` and run
+`vendor/codemirror/build.sh` (requires Node.js). Set `localStorage['intel.editor'] = 'plain'` to
+fall back to plain textareas.
+
 Shared helpers in `core/utils.js`: `escapeHtml`, `safeUrl`, the `api` request helper
 (`api.get/post/put/patch/delete`), `visibleInterval` (polling paused while the tab is hidden)
 and `loadScript` (on-demand loading of heavy libraries).

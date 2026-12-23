@@ -182,31 +182,31 @@
 }
 
 /* Dark theme */
-:root[data-theme='dark'] .cheatsheet-group,
+:root[data-theme='dark-cyan'] .cheatsheet-group,
 :root[data-theme='dark-purple'] .cheatsheet-group {
   background: #1f1f1d;
   border-color: #34342f;
 }
-:root[data-theme='dark'] .cheatsheet-table table,
+:root[data-theme='dark-cyan'] .cheatsheet-table table,
 :root[data-theme='dark-purple'] .cheatsheet-table table {
   background: #1a1a18;
   border-color: #34342f;
 }
-:root[data-theme='dark'] .cheatsheet-table th,
+:root[data-theme='dark-cyan'] .cheatsheet-table th,
 :root[data-theme='dark-purple'] .cheatsheet-table th,
-:root[data-theme='dark'] .cheatsheet-table td,
+:root[data-theme='dark-cyan'] .cheatsheet-table td,
 :root[data-theme='dark-purple'] .cheatsheet-table td {
   border-bottom-color: #2a2a27;
 }
-:root[data-theme='dark'] .cheatsheet-list kbd,
+:root[data-theme='dark-cyan'] .cheatsheet-list kbd,
 :root[data-theme='dark-purple'] .cheatsheet-list kbd,
-:root[data-theme='dark'] .cheatsheet-list code,
+:root[data-theme='dark-cyan'] .cheatsheet-list code,
 :root[data-theme='dark-purple'] .cheatsheet-list code {
   background: #2a2a27;
   border-color: #3a3a35;
   color: #ececea;
 }
-:root[data-theme='dark'] .type-pill,
+:root[data-theme='dark-cyan'] .type-pill,
 :root[data-theme='dark-purple'] .type-pill {
   background: #2a2a27;
 }

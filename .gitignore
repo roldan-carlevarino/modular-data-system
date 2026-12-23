@@ -6,3 +6,7 @@ secrets.h
 __pycache__/
 *.pyc
 .venv/
+
+# JS tooling (vendor bundles are built by vendor/*/build.sh)
+node_modules/
+package-lock.json

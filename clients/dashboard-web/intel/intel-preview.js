@@ -6,6 +6,10 @@
      Ctrl/Cmd + S      → click the Save button for this block.
      Esc               → close the live preview pane (if open).
 
+   The preview opens automatically (side by side) when a block enters edit
+   mode; closing it remembers the choice (localStorage intel.autoPreview)
+   until it is opened again.
+
    Implementation: a MutationObserver attaches the listener directly to
    each `.block-editor` textarea as soon as it is inserted into the
    DOM. Visible Preview / Save buttons are also injected into the
@@ -17,6 +21,14 @@
   const DEBOUNCE_MS = 250;
   const HINT_TEXT   = 'Ctrl+Enter preview · Ctrl+S save · Esc close';
   const ATTACHED    = 'data-preview-bound';
+  const AUTO_KEY    = 'intel.autoPreview';
+
+  function autoPreviewEnabled() {
+    try { return localStorage.getItem(AUTO_KEY) !== '0'; } catch { return true; }
+  }
+  function rememberAutoPreview(on) {
+    try { localStorage.setItem(AUTO_KEY, on ? '1' : '0'); } catch { /* noop */ }
+  }
 
   // ────────────────────────────── Preview rendering ─────────────────
   function findOrCreatePreview(textarea) {
@@ -37,7 +49,10 @@
     `;
     block.appendChild(preview);
     preview.querySelector('.block-live-preview-close')
-      .addEventListener('click', () => closePreview(textarea));
+      .addEventListener('click', () => {
+        rememberAutoPreview(false);
+        closePreview(textarea);
+      });
     return preview;
   }
 
@@ -52,6 +67,8 @@
 
 
   async function renderPreview(textarea) {
+    // The editor may have been saved/cancelled while a debounced render was pending
+    if (!textarea.isConnected || !textarea.dataset.previewOpen) return;
     const preview = findOrCreatePreview(textarea);
     if (!preview) return;
     const body = preview.querySelector('.block-live-preview-body');
@@ -115,8 +132,10 @@
     if (!block) return;
     const isOpen = !!textarea.dataset.previewOpen;
     if (isOpen && !forceOpen) {
+      rememberAutoPreview(false);
       closePreview(textarea);
     } else {
+      rememberAutoPreview(true);
       textarea.dataset.previewOpen = '1';
       block.classList.add('has-live-preview');
       renderPreview(textarea);
@@ -189,6 +208,23 @@
       toolbar.appendChild(previewBtn);
       toolbar.appendChild(saveBtn);
     }
+
+    if (autoPreviewEnabled()) {
+      textarea.dataset.previewOpen = '1';
+      const block = textarea.closest('.knowledge-block');
+      if (block) block.classList.add('has-live-preview');
+      renderPreview(textarea);
+    }
+  }
+
+  // Drop preview panes whose block has left edit mode (saved / cancelled)
+  function cleanupStalePreviews() {
+    document.querySelectorAll('.knowledge-block.has-live-preview').forEach((block) => {
+      if (block.querySelector('textarea.block-editor')) return;
+      block.classList.remove('has-live-preview');
+      const preview = block.querySelector(':scope > .block-live-preview');
+      if (preview) preview.remove();
+    });
   }
 
   function scanAndBind(root) {
@@ -201,13 +237,16 @@
     scanAndBind(document);
 
     const obs = new MutationObserver((mutations) => {
+      let removed = false;
       for (const m of mutations) {
+        if (m.removedNodes.length) removed = true;
         for (const node of m.addedNodes) {
           if (node.nodeType !== 1) continue;
           if (node.matches && node.matches('textarea.block-editor')) bindTextarea(node);
           else if (node.querySelectorAll) scanAndBind(node);
         }
       }
+      if (removed) cleanupStalePreviews();
     });
     obs.observe(document.body, { childList: true, subtree: true });
 

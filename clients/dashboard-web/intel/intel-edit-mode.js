@@ -168,8 +168,10 @@
   document.addEventListener('keydown', (e) => {
     // Ctrl/Cmd + E → enter edit mode on hovered block
     if ((e.ctrlKey || e.metaKey) && (e.key === 'e' || e.key === 'E')) {
-      // Don't intercept if the user is typing in another input
-      const t = e.target;
+      // Don't intercept if the user is typing in another input. Inside a
+      // CodeMirror editor (intel-editor.js), judge by its source textarea.
+      const cm = e.target && e.target.closest && e.target.closest('.intel-cm');
+      const t = cm ? cm._cmSource : e.target;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA') &&
           !(t.classList && t.classList.contains('block-editor'))) {
         return;

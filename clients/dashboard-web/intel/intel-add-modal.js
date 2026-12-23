@@ -110,6 +110,8 @@
 
         // Keyboard inside modal
         modalEl.addEventListener('keydown', e => {
+            // Already handled inside the editor (e.g. Esc closing the autocomplete popup)
+            if (e.defaultPrevented) return;
             if (e.key === 'Escape') {
                 e.preventDefault();
                 closeModal();

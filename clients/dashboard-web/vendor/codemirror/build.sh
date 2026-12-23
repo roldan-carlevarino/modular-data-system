@@ -7,3 +7,4 @@ npm install --no-audit --no-fund
 npm run build
 rm -rf node_modules package-lock.json
 echo "Built $(du -h codemirror.bundle.js | cut -f1) codemirror.bundle.js"
+echo "Remember to bump BUNDLE_VERSION in intel/intel-editor.js (cache busting)."

@@ -20,7 +20,10 @@
 (function () {
   'use strict';
 
-  const BUNDLE_SRC = 'vendor/codemirror/codemirror.bundle.js';
+  // Bump BUNDLE_VERSION whenever vendor/codemirror/build.sh regenerates the bundle,
+  // so browsers don't pair this file with a stale cached bundle.
+  const BUNDLE_VERSION = '3';
+  const BUNDLE_SRC = `vendor/codemirror/codemirror.bundle.js?v=${BUNDLE_VERSION}`;
   const TARGETS = [
     { selector: 'textarea.block-editor', mode: 'markdown' },
     { selector: 'textarea.postit-note-editor', mode: 'markdown', variant: 'postit' },
@@ -187,7 +190,7 @@
 
   function latexSource(CM) {
     const options = LATEX.map(([label, snippet, detail]) => snippet
-      ? CM.snippetCompletion(snippet, { label, detail, type: 'function', boost: label.startsWith('\\begin') ? -1 : 0 })
+      ? trackedSnippet(CM, snippet, { label, detail, type: 'function', boost: label.startsWith('\\begin') ? -1 : 0 })
       : { label, detail, type: 'constant' });
     // Chained commands count as one word: \left\{, \arg\max, \mathbb{E}, \begin{cases}
     const WORD = /(?:\\[a-zA-Z]+)*\\[a-zA-Z]*[{([|]?[a-zA-Z*]*$|(?:\\[a-zA-Z]+)+\\[{|]$/;
@@ -204,7 +207,7 @@
       if (!m) return null;
       const from = m.from + m.text.indexOf('/');
       const options = slashItems().map(([label, detail, snippet, text]) => {
-        if (snippet) return CM.snippetCompletion(snippet, { label, detail, type: 'keyword' });
+        if (snippet) return trackedSnippet(CM, snippet, { label, detail, type: 'keyword' });
         return {
           label, detail, type: 'keyword',
           apply: (view, _c, f, t) => view.dispatch({
@@ -333,6 +336,112 @@
     return [CM.Prec.high(input), CM.Prec.high(backspace)];
   }
 
+  // Snippet navigation with Enter (e.g. \frac{num}{den}): Enter jumps to the next
+  // placeholder and, after the last one, out of the template. CodeMirror ends a
+  // snippet on its last field, never starts one for single-field templates
+  // (\sqrt{x}) and drops the outer snippet when one is nested inside another, so
+  // inserted templates are tracked here as a stack of ranges; inside one, Enter
+  // moves to the next {…} group (selecting its placeholder) or past the template.
+  // Tab keeps CodeMirror's behaviour; Shift+Enter inserts a newline.
+  let snippetTracker = null;
+
+  function getSnippetTracker(CM) {
+    if (snippetTracker || !CM.StateField) return snippetTracker;
+    const push = CM.StateEffect.define();
+    const drop = CM.StateEffect.define(); // drop ranges from this index (inclusive)
+    const field = CM.StateField.define({
+      create: () => [],
+      update(stack, tr) {
+        if (tr.docChanged) {
+          stack = stack.map(r => ({ from: tr.changes.mapPos(r.from, -1), to: tr.changes.mapPos(r.to, 1) }));
+        }
+        for (const e of tr.effects) {
+          if (e.is(push)) stack = [...stack, e.value];
+          if (e.is(drop)) stack = stack.slice(0, e.value);
+        }
+        const head = tr.state.selection.main.head;
+        return stack.filter(r => head >= r.from && head <= r.to);
+      },
+    });
+    snippetTracker = { push, drop, field };
+    return snippetTracker;
+  }
+
+  // Wrap a snippet completion so the inserted template's range is remembered
+  function trackedSnippet(CM, template, opts) {
+    const completion = CM.snippetCompletion(template, opts);
+    const tracker = getSnippetTracker(CM);
+    // Multi-line templates (code, lists, align…) keep Enter = newline after their last field
+    if (!tracker || template.includes('\n')) return completion;
+    const apply = completion.apply;
+    completion.apply = (view, c, from, to) => {
+      const before = view.state.doc.length;
+      apply(view, c, from, to);
+      const end = from + (view.state.doc.length - before) + (to - from);
+      view.dispatch({ effects: tracker.push.of({ from, to: end }) });
+    };
+    return completion;
+  }
+
+  // From `pos` inside a {…} group, find the next sibling group ("}{", "}^{",
+  // "}_{") before `limit`: returns its inner range, or null if there is none.
+  function nextBraceGroup(text, pos, limit) {
+    let depth = 0;
+    let close = -1;
+    for (let i = pos; i < limit; i++) {
+      const ch = text[i];
+      if (ch === '\\') { i++; continue; }
+      if (ch === '{') depth++;
+      else if (ch === '}') { if (depth === 0) { close = i; break; } depth--; }
+    }
+    if (close < 0) return null;
+    let j = close + 1;
+    if (text[j] === '^' || text[j] === '_') j++;
+    if (text[j] !== '{') return null;
+    depth = 0;
+    for (let k = j + 1; k < limit; k++) {
+      const ch = text[k];
+      if (ch === '\\') { k++; continue; }
+      if (ch === '{') depth++;
+      else if (ch === '}') { if (depth === 0) return { from: j + 1, to: k }; depth--; }
+    }
+    return null;
+  }
+
+  function snippetEnter(CM) {
+    const tracker = getSnippetTracker(CM);
+    if (!tracker || !CM.hasNextSnippetField || !CM.clearSnippet) return []; // older bundle
+    const run = (view) => {
+      const { state } = view;
+      if (CM.completionStatus(state) === 'active') return false; // Enter accepts the completion
+      if (CM.hasNextSnippetField(state)) return CM.nextSnippetField(view);
+      const stack = state.field(tracker.field, false) || [];
+      const head = state.selection.main.to;
+      // innermost tracked template that still has content after the cursor
+      let idx = stack.length - 1;
+      while (idx >= 0 && head >= stack[idx].to) idx--;
+      if (idx < 0) return false;
+      CM.clearSnippet(view);
+      const text = state.doc.toString();
+      let pos = head;
+      // Leaving a nested template that closes its parent's group (\frac{\frac{1}{2}|}{…})
+      // continues straight to the parent's next group.
+      for (; idx >= 0; idx--) {
+        const range = stack[idx];
+        const group = nextBraceGroup(text, pos, range.to);
+        if (group) {
+          view.dispatch({ selection: { anchor: group.from, head: group.to }, effects: tracker.drop.of(idx + 1), scrollIntoView: true });
+          return true;
+        }
+        pos = range.to;
+        if (idx === 0 || text[pos] !== '}') break;
+      }
+      view.dispatch({ selection: { anchor: pos }, effects: tracker.drop.of(Math.max(idx, 0)), scrollIntoView: true });
+      return true;
+    };
+    return [tracker.field, CM.Prec.highest(CM.keymap.of([{ key: 'Enter', run }]))];
+  }
+
   // ───────────────────────────── Editor setup ────────────────────────────────
 
   function codeLanguages(CM) {
@@ -406,6 +515,7 @@
       ext.push(CM.markdown({ base: CM.markdownLanguage, codeLanguages: codeLanguages(CM) }));
       ext.push(mathHighlighter(CM));
       ext.push(dollarHandling(CM));
+      ext.push(snippetEnter(CM));
     }
     if (textarea.placeholder) ext.push(CM.placeholder(textarea.placeholder));
     return ext;

@@ -678,6 +678,8 @@ function extractMermaidCode(text) {
 // Raw text placed inside <textarea>…</textarea> via innerHTML must have & and <
 // escaped, otherwise entities like "&lt;" are decoded (silently altering the
 // content on save) and a literal "</textarea>" would break out of the element.
+// Note: the HTML parser drops one newline right after <textarea>, so templates
+// write `<textarea>\n${escapeTextareaContent(x)}` to keep a leading blank line.
 function escapeTextareaContent(s) {
     return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
 }
@@ -817,7 +819,7 @@ function buildDiagramEditor(mermaidCode) {
             </select>
         </div>
         <div class="diagram-panes">
-            <textarea class="diagram-code">${escapeTextareaContent(code)}</textarea>
+            <textarea class="diagram-code">\n${escapeTextareaContent(code)}</textarea>
             <div class="diagram-preview"></div>
         </div>
     </div>`;
@@ -1988,11 +1990,11 @@ async function handleEditClick(event) {
         blockDiv.querySelectorAll('.block-postit').forEach(p => p.remove());
 
         const _notesHtml = _editNotes.map(n =>
-          `<textarea class="postit-note-editor">${escapeTextareaContent(n)}</textarea>`
+          `<textarea class="postit-note-editor">\n${escapeTextareaContent(n)}</textarea>`
         ).join('');
         contentDiv.innerHTML = `
           <select class="block-type-editor">${typeOptions}</select>
-          <textarea class="block-editor">${escapeTextareaContent(_editBody)}</textarea>
+          <textarea class="block-editor">\n${escapeTextareaContent(_editBody)}</textarea>
           <div class="block-editor-toolbar">
             <label class="btn-upload-img" title="Upload image to B2">
               📎 Upload image

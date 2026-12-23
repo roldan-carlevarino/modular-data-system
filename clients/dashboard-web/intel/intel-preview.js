@@ -66,6 +66,8 @@
   }
 
 
+  const renderSeq = new WeakMap();
+
   async function renderPreview(textarea) {
     // The editor may have been saved/cancelled while a debounced render was pending
     if (!textarea.isConnected || !textarea.dataset.previewOpen) return;
@@ -74,7 +76,14 @@
     const body = preview.querySelector('.block-live-preview-body');
     if (!body) return;
 
-    const raw = textarea.value || '';
+    // b2:// image refs need signed URLs (cached for 55 min by resolveB2Images)
+    const seq = (renderSeq.get(textarea) || 0) + 1;
+    renderSeq.set(textarea, seq);
+    let raw = textarea.value || '';
+    if (typeof window.resolveB2Images === 'function' && raw.includes('b2://')) {
+      try { raw = await window.resolveB2Images(raw); } catch (_) { /* keep raw */ }
+      if (renderSeq.get(textarea) !== seq) return; // a newer render started meanwhile
+    }
     let html;
     try {
       if (typeof window.contentToHtml === 'function')      html = window.contentToHtml(raw);

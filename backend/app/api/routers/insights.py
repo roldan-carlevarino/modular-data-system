@@ -178,7 +178,7 @@ def _weight_summary(cur, since, period_days):
     # Several rows per day can exist: break ties by insertion time.
     cur.execute(
         "SELECT weight, date FROM weight_log "
-        "ORDER BY date DESC, created_at DESC LIMIT 1"
+        "ORDER BY date DESC, created_at DESC NULLS LAST LIMIT 1"
     )
     latest = cur.fetchone()
 
@@ -191,7 +191,7 @@ def _weight_summary(cur, since, period_days):
 
     cur.execute(
         "SELECT weight, date FROM weight_log WHERE date >= %s "
-        "ORDER BY date ASC, created_at ASC LIMIT 1",
+        "ORDER BY date ASC, created_at ASC NULLS LAST LIMIT 1",
         (since,),
     )
     earliest = cur.fetchone()

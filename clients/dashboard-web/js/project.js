@@ -919,22 +919,24 @@ function xsToUniverSnapshot(legacy) {
 
 let projectAttachmentsModal = null;
 
+// Pinned: Univer 1.x no longer ships UMD bundles (lib/umd), which this <script>-based
+// loader needs. 0.25.1 is the last release that has them.
 const UNIVER_SCRIPTS = [
   'https://unpkg.com/react@18.3.1/umd/react.production.min.js',
   'https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js',
-  'https://unpkg.com/rxjs/dist/bundles/rxjs.umd.min.js',
-  'https://unpkg.com/@univerjs/presets/lib/umd/index.js',
-  'https://unpkg.com/@univerjs/preset-sheets-core/lib/umd/index.js',
-  'https://unpkg.com/@univerjs/preset-sheets-core/lib/umd/locales/en-US.js',
-  'https://unpkg.com/@univerjs/preset-sheets-data-validation/lib/umd/index.js',
-  'https://unpkg.com/@univerjs/preset-sheets-data-validation/lib/umd/locales/en-US.js',
-  'https://unpkg.com/@univerjs/preset-sheets-filter/lib/umd/index.js',
-  'https://unpkg.com/@univerjs/preset-sheets-filter/lib/umd/locales/en-US.js',
+  'https://unpkg.com/rxjs@7.8.2/dist/bundles/rxjs.umd.min.js',
+  'https://unpkg.com/@univerjs/presets@0.25.1/lib/umd/index.js',
+  'https://unpkg.com/@univerjs/preset-sheets-core@0.25.1/lib/umd/index.js',
+  'https://unpkg.com/@univerjs/preset-sheets-core@0.25.1/lib/umd/locales/en-US.js',
+  'https://unpkg.com/@univerjs/preset-sheets-data-validation@0.25.1/lib/umd/index.js',
+  'https://unpkg.com/@univerjs/preset-sheets-data-validation@0.25.1/lib/umd/locales/en-US.js',
+  'https://unpkg.com/@univerjs/preset-sheets-filter@0.25.1/lib/umd/index.js',
+  'https://unpkg.com/@univerjs/preset-sheets-filter@0.25.1/lib/umd/locales/en-US.js',
 ];
 const UNIVER_STYLES = [
-  'https://unpkg.com/@univerjs/preset-sheets-core/lib/index.css',
-  'https://unpkg.com/@univerjs/preset-sheets-data-validation/lib/index.css',
-  'https://unpkg.com/@univerjs/preset-sheets-filter/lib/index.css',
+  'https://unpkg.com/@univerjs/preset-sheets-core@0.25.1/lib/index.css',
+  'https://unpkg.com/@univerjs/preset-sheets-data-validation@0.25.1/lib/index.css',
+  'https://unpkg.com/@univerjs/preset-sheets-filter@0.25.1/lib/index.css',
 ];
 
 function loadUniver() {
@@ -1174,15 +1176,21 @@ async function loadProjectAttachment(attId) {
     projectAttachmentsState.univerAPI = univerAPI;
     projectAttachmentsState.workbook = workbook;
 
-    // Track edits as dirty
+    // Track edits as dirty. Only user-issued commands count: the formula engine
+    // writes recalculated results through internal mutations (e.g. on load),
+    // which must not flag the sheet as modified. View-only commands are ignored.
+    const COMMAND_TYPE = 0;
+    // doc.* commands drive the internal cell/formula-bar text editor (fired on load too);
+    // committed cell edits always arrive as sheet.* commands.
+    const NON_EDIT_COMMAND = /^doc\.|activate|active-sheet|zoom|scroll|selection|copy|find|search|sidebar|dialog|panel/i;
     try {
-      univerAPI.addEvent(univerAPI.Event.SheetValueChanged, () => {
+      univerAPI.addEvent(univerAPI.Event.CommandExecuted, (cmd) => {
+        if (cmd.type !== COMMAND_TYPE || NON_EDIT_COMMAND.test(cmd.id || '')) return;
         projectAttachmentsState.dirty = true;
         setPaStatus('Unsaved changes');
       });
     } catch (e) {
-      // Fallback: mark dirty on any sheet edit-related event if API differs across versions
-      console.warn('univer event hook fallback', e);
+      console.warn('univer event hook unavailable', e);
     }
 
     renderProjectAttachmentsSidebar();

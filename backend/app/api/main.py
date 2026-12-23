@@ -290,6 +290,13 @@ def _run_migrations():
                 ON career_person USING GIN(tags);
         """)
 
+        # Weight log: created_at is used to pick the latest entry of a day
+        # (insights + /weight/today); older tables were created without it.
+        cur.execute("""
+            ALTER TABLE IF EXISTS weight_log
+            ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()
+        """)
+
         # Knowledge blocks: ensure 'name' column exists for older deployments
         cur.execute("""
             ALTER TABLE knowledge_blocks

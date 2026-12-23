@@ -25,6 +25,8 @@ def _ensure_weight_table(cur):
         )
         """
     )
+    # Older deployments predate created_at (used to pick the latest entry of a day)
+    cur.execute("ALTER TABLE weight_log ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()")
     # Older deployments stored whole kilograms only
     cur.execute(
         """
@@ -57,7 +59,7 @@ def get_today_weight():
             SELECT weight
             FROM weight_log
             WHERE date = %s
-            ORDER BY created_at DESC, id DESC
+            ORDER BY created_at DESC NULLS LAST
             LIMIT 1
             """,
             (today,),

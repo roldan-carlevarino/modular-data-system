@@ -117,6 +117,7 @@
         ? window.contentToHtml(parsed.body)
         : parsed.body;
       contentDiv.innerHTML = html;
+      if (typeof window.markDuplicateTitle === 'function') window.markDuplicateTitle(block);
 
       // Re-render post-its
       block.querySelectorAll('.block-postit').forEach(p => p.remove());

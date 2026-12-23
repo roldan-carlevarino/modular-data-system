@@ -1510,6 +1510,16 @@ function contentToHtml(text) {
   return html;
 }
 
+// The header already shows the block title (taken from its first "# heading"),
+// so hide that heading in the body when it is the same text.
+function markDuplicateTitle(blockDiv) {
+  const titleEl = blockDiv && blockDiv.querySelector('.block-header .block-title');
+  const h1 = blockDiv && blockDiv.querySelector(':scope > .block-content > h1');
+  if (!h1) return;
+  const norm = (t) => (t || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  h1.classList.toggle('block-title-dup', !!titleEl && norm(titleEl.textContent) === norm(h1.textContent));
+}
+
 // [[Concept]] / [[Concept|label]] → link that opens that concept in Intel.
 // Text inside <pre>/<code> is left untouched.
 function renderConceptLinks(html) {
@@ -1596,6 +1606,7 @@ async function renderKnowledge(blocks) {
       blockDiv.appendChild(header);
       blockDiv.appendChild(content);
       viewer.appendChild(blockDiv);
+      markDuplicateTitle(blockDiv);
       _blockParsed.notes.forEach((n, i) => addPostItToBlock(blockDiv, n, block.id, i));
   }
 
@@ -1930,6 +1941,7 @@ async function handleEditClick(event) {
             
             // Renderizar el HTML
             contentDiv.innerHTML = contentToHtml(await resolveB2Images(newContent));
+            markDuplicateTitle(blockDiv);
             editBtn.textContent = 'Edit';
 
             // Re-render post-its

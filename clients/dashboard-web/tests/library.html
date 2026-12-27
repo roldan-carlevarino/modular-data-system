@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Library regression tests</title>
+</head>
+<body>
+    <h1>Library regression tests</h1>
+    <pre id="result">Running…</pre>
+    <iframe id="fixture" hidden></iframe>
+    <script>
+        (async () => {
+            const result = document.getElementById('result');
+            const passed = [];
+            const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+            const assert = (condition, message) => {
+                if (!condition) throw new Error(message);
+                passed.push(message);
+            };
+            const waitFor = async (condition, message) => {
+                for (let i = 0; i < 100; i++) {
+                    if (condition()) return;
+                    await sleep(20);
+                }
+                throw new Error(`Timed out: ${message}`);
+            };
+
+            try {
+                const [html, utils, script] = await Promise.all([
+                    '../index.html', '../core/utils.js', '../library/library.js',
+                ].map(url => fetch(url, { cache: 'no-store' }).then(response => {
+                    if (!response.ok) throw new Error(`Could not load ${url}`);
+                    return response.text();
+                })));
+
+                const win = document.getElementById('fixture').contentWindow;
+                const doc = win.document;
+                const source = new DOMParser().parseFromString(html, 'text/html');
+                doc.body.innerHTML = '<input type="radio" id="tab12" checked>';
+                for (const id of ['library', 'libModal', 'libImportModal', 'libColModal']) {
+                    doc.body.append(source.getElementById(id));
+                }
+
+                const item = {
+                    id: 1, type: 'paper', title: 'Test', year: 2020, status: 'reading',
+                    authors: [{ name: 'Ada', orcid: '0000-1' }, { name: 'Surname, Name', orcid: '0000-2' }],
+                    tags: [], collections: [{ id: 1, name: 'Archived' }, { id: 3, name: 'Visible' }],
+                    links: [], notes_count: 1, highlights_count: 0,
+                };
+                const items = Array.from({ length: 503 }, (_, index) => ({
+                    ...item, id: index + 1, title: index ? `Item ${index + 1}` : item.title,
+                }));
+                const collections = [
+                    { id: 1, name: 'Archived', parent_id: null, archived: true, item_count: 1 },
+                    { id: 2, name: 'Active child', parent_id: 1, archived: false, item_count: 0 },
+                    { id: 3, name: 'Visible', parent_id: null, archived: false, item_count: 1, project_id: 91, project_name: 'Inactive project' },
+                ];
+                const patches = [];
+                const imports = [];
+                const pdfImports = [];
+                const collectionPatches = [];
+                const offsets = [];
+                let collectionsFail = false;
+                let secondPageFails = false;
+                let detailLoads = 0;
+                win.API_BASE = '/mock';
+                win.fetch = async (url, options = {}) => {
+                    const path = String(url).replace('/mock', '');
+                    let body;
+                    if (path.startsWith('/library/items?')) {
+                        const params = new URLSearchParams(path.split('?')[1]);
+                        const query = params.get('q');
+                        if (query === 'slow search') await sleep(550);
+                        if (query) {
+                            body = [{ ...item, title: query }];
+                        } else {
+                            const offset = Number(params.get('offset') || 0);
+                            offsets.push(offset);
+                            if (secondPageFails && offset === 500) {
+                                return new Response(JSON.stringify({ detail: 'Page unavailable' }), { status: 503 });
+                            }
+                            body = items.slice(offset, offset + Number(params.get('limit') || 100));
+                        }
+                    } else if (path === '/library/collections?include_archived=true') {
+                        if (collectionsFail) {
+                            return new Response(JSON.stringify({ detail: 'Offline' }), { status: 503 });
+                        }
+                        body = collections;
+                    } else if (['/library/projects', '/library/tags', '/library/items/1/highlights'].includes(path)) {
+                        body = [];
+                    } else if (path === '/library/stats') {
+                        body = { total: items.length, with_files: 0 };
+                    } else if (path === '/library/items/1/notes') {
+                        body = [{ id: 9, body_md: '\nfirst line', updated_at: null }];
+                    } else if (path === '/library/items/1' && options.method === 'PATCH') {
+                        patches.push(JSON.parse(options.body));
+                        body = { ok: true };
+                    } else if (path === '/library/items/1') {
+                        detailLoads++;
+                        body = item;
+                    } else if (path === '/library/import') {
+                        const payload = JSON.parse(options.body);
+                        if (payload.value === 'slow import') await sleep(300);
+                        if (payload.save) imports.push(payload.value);
+                        body = payload.save ? { id: 1 } : {
+                            draft: { type: 'paper', title: payload.value, authors: [] },
+                        };
+                    } else if (path === '/library/import-pdf') {
+                        const name = options.body.get('file').name;
+                        if (options.body.get('save') === 'true') pdfImports.push(name);
+                        body = { id: 1, draft: { type: 'paper', title: name, authors: [] } };
+                    } else if (path === '/library/collections/3' && options.method === 'PATCH') {
+                        collectionPatches.push(JSON.parse(options.body));
+                        body = { ok: true };
+                    } else {
+                        throw new Error(`Unexpected request: ${path}`);
+                    }
+                    return new Response(JSON.stringify(body), { status: 200 });
+                };
+                win.eval(utils);
+                win.eval(script);
+                const $ = id => doc.getElementById(id);
+                await waitFor(() => doc.querySelectorAll('.library__card').length === 503, 'all pages');
+                assert(offsets.includes(500), 'Loads more than 100 items');
+                assert($('libCollectionList').textContent.includes('Active child'), 'Shows an active child of an archived collection');
+                assert(!$('libCollectionList').textContent.includes('Archived'), 'Hides archived collections by default');
+
+                doc.querySelector('.library__card').click();
+                await waitFor(() => doc.querySelector('.library__note-body'), 'item detail');
+                assert(doc.querySelector('.library__note-body').value === '\nfirst line', 'Preserves a note’s initial newline');
+                $('libDetEdit').click();
+                const checked = [...doc.querySelectorAll('#libFCollections input:checked')].map(input => Number(input.value));
+                assert(checked.includes(1) && checked.includes(3), 'Keeps archived collections selected');
+                $('libModalSave').click();
+                await waitFor(() => patches.length === 1, 'item save');
+                assert(JSON.stringify(patches[0].authors) === JSON.stringify(item.authors), 'Preserves author metadata');
+                assert(patches[0].collection_ids.includes(1), 'Saves archived collection membership');
+                await waitFor(() => detailLoads >= 2 && $('libDetEdit'), 'refresh after save');
+                $('libDetEdit').click();
+                $('libFAuthors').value += ', New Author';
+                $('libModalSave').click();
+                await waitFor(() => patches.length === 2, 'save edited authors');
+                assert(JSON.stringify(patches[1].authors) === JSON.stringify([...item.authors, { name: 'New Author' }]),
+                    'Preserves existing author metadata when adding an author');
+                await waitFor(() => detailLoads >= 3 && $('libDetEdit'), 'refresh after author edit');
+
+                const search = $('libSearch');
+                search.value = 'slow search';
+                search.dispatchEvent(new Event('input', { bubbles: true }));
+                await sleep(300);
+                search.value = 'latest search';
+                search.dispatchEvent(new Event('input', { bubbles: true }));
+                await sleep(850);
+                assert(doc.querySelector('.library__card-title').textContent === 'latest search', 'Ignores stale search responses');
+
+                $('libImportBtn').click();
+                const input = $('libImportInput');
+                input.value = 'first';
+                $('libImportFetch').click();
+                await waitFor(() => !$('libImportSave').disabled, 'import preview');
+                input.value = 'changed';
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                assert($('libImportSave').disabled, 'Invalidates preview when identifier changes');
+                input.value = 'slow import';
+                $('libImportFetch').click();
+                await sleep(20);
+                input.value = 'latest import';
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                $('libImportFetch').click();
+                await sleep(350);
+                assert($('libImportPreview').textContent.includes('latest import'), 'Ignores stale import previews');
+                $('libImportSave').click();
+                await waitFor(() => imports.length === 1, 'import save');
+                assert(imports[0] === 'latest import', 'Saves the previewed identifier');
+                await waitFor(() => $('libImportModal').style.display === 'none', 'import modal closes');
+
+                $('libImportBtn').click();
+                const transfer = new win.DataTransfer();
+                transfer.items.add(new win.File(['PDF'], 'sample.pdf', { type: 'application/pdf' }));
+                $('libImportPdf').files = transfer.files;
+                $('libImportPdf').dispatchEvent(new Event('change', { bubbles: true }));
+                await waitFor(() => !$('libImportSave').disabled, 'PDF preview');
+                $('libImportSave').click();
+                await waitFor(() => pdfImports.length === 1, 'PDF import save');
+                assert(pdfImports[0] === 'sample.pdf', 'Imports the previewed PDF');
+                await waitFor(() => $('libDetEdit'), 'detail after PDF import');
+                $('libDetEdit').click();
+
+                collectionsFail = true;
+                $('tab12').dispatchEvent(new Event('change'));
+                await waitFor(() => $('libCollectionList').textContent.includes('Offline'), 'collection error');
+                let alertText = '';
+                win.alert = message => { alertText = message; };
+                $('libModalSave').click();
+                assert(patches.length === 2 && alertText.includes('unavailable'), 'Blocks saving an open editor when collections fail');
+                $('libModalCancel').click();
+                alertText = '';
+                $('libNewBtn').click();
+                assert(alertText.includes('unavailable'), 'Blocks unsafe edits when collections fail to load');
+                collectionsFail = false;
+                $('libRetryCollections').click();
+                await waitFor(() => $('libCollectionList').textContent.includes('Active child'), 'collection retry');
+                assert(true, 'Retries failed collection loading');
+                doc.querySelector('[data-edit-id="3"]').click();
+                assert($('libColProject').value === '91', 'Keeps an inactive linked project selected');
+                $('libColModalSave').click();
+                await waitFor(() => collectionPatches.length === 1, 'collection save');
+                assert(collectionPatches[0].project_id === 91, 'Preserves the inactive project when saving');
+
+                secondPageFails = true;
+                search.value = '';
+                search.dispatchEvent(new Event('input', { bubbles: true }));
+                await waitFor(() => $('libEmpty').textContent.includes('Page unavailable'), 'pagination error');
+                assert(!doc.querySelector('.library__card'), 'Shows an error instead of an incomplete result');
+                secondPageFails = false;
+                search.dispatchEvent(new Event('input', { bubbles: true }));
+                await waitFor(() => doc.querySelectorAll('.library__card').length === 503, 'pagination retry');
+                assert(true, 'Reloads all items after a pagination error');
+                result.textContent = `Passed ${passed.length} tests:\n${passed.join('\n')}`;
+                result.dataset.status = 'passed';
+            } catch (error) {
+                result.textContent = `Failed: ${error.message}\n\nPassed before failure:\n${passed.join('\n')}`;
+                result.dataset.status = 'failed';
+            }
+        })();
+    </script>
+</body>
+</html>

@@ -17,14 +17,24 @@
     const state = {
         items: [],
         collections: [],
+        collectionsReady: false,
+        collectionsError: null,
         projects: [],
+        projectsReady: false,
         tags: [],
         filters: { type: '', status: '', q: '', collection_id: null, tag: null },
         selectedId: null,
         editing: null,        // null = new, otherwise existing id
+        editingAuthors: [],
         editingCollection: null, // null = new, otherwise collection object
         importDraft: null,
         importPdf: null,      // File object when importing from a PDF
+        importValue: null,
+        importRequest: 0,
+        itemsRequest: 0,
+        collectionsRequest: 0,
+        itemsError: null,
+        totalItems: null,
         collapsedCollections: new Set(), // collection ids that are collapsed in the tree
         showArchived: false,  // whether archived collections are shown in the tree
         detailItem: null,     // full item currently shown in the detail pane
@@ -68,9 +78,9 @@
         let searchTimer = null;
         $('libSearch').addEventListener('input', (e) => {
             clearTimeout(searchTimer);
-            const v = e.target.value;
+            state.filters.q = e.target.value.trim();
+            state.itemsRequest++;
             searchTimer = setTimeout(() => {
-                state.filters.q = v.trim();
                 loadItems();
             }, 250);
         });
@@ -114,6 +124,7 @@
         $('libImportInput').addEventListener('keydown', (e) => {
             if (e.key === 'Enter') { e.preventDefault(); fetchImport(); }
         });
+        $('libImportInput').addEventListener('input', invalidateImport);
         $('libImportPdf').addEventListener('change', fetchImportPdf);
 
         // Lazy load when the tab becomes active
@@ -132,6 +143,7 @@
 
     // ---- Loaders ----
     async function loadItems() {
+        const request = ++state.itemsRequest;
         const params = new URLSearchParams();
         if (state.filters.type) params.set('type', state.filters.type);
         if (state.filters.status) params.set('status', state.filters.status);
@@ -142,19 +154,38 @@
             params.set('include_sub', 'true');
         }
         try {
-            state.items = await api(`/library/items?${params}`);
+            const items = [];
+            const pageSize = 500;
+            params.set('limit', pageSize);
+            let page;
+            do {
+                params.set('offset', items.length);
+                page = await api(`/library/items?${params}`);
+                if (request !== state.itemsRequest) return;
+                items.push(...page);
+            } while (page.length === pageSize);
+            state.items = items;
+            state.itemsError = null;
         } catch (e) {
-            state.items = [];
-            console.warn('library/items failed:', e);
+            if (request !== state.itemsRequest) return;
+            state.itemsError = e.message;
         }
         renderList();
     }
 
     async function loadCollections() {
+        const request = ++state.collectionsRequest;
+        state.collectionsReady = false;
         try {
-            state.collections = await api(`/library/collections${state.showArchived ? '?include_archived=true' : ''}`);
+            const collections = await api('/library/collections?include_archived=true');
+            if (request !== state.collectionsRequest) return;
+            state.collections = collections;
+            state.collectionsReady = true;
+            state.collectionsError = null;
+        } catch (e) {
+            if (request !== state.collectionsRequest) return;
+            state.collectionsError = e.message;
         }
-        catch (e) { state.collections = []; }
         renderCollections();
     }
 
@@ -166,12 +197,21 @@
             btn.classList.toggle('is-active', state.showArchived);
             btn.title = state.showArchived ? 'Hide archived collections' : 'Show archived collections';
         }
-        loadCollections();
+        if (!state.showArchived && state.collections.find(c => c.id === state.filters.collection_id)?.archived) {
+            state.filters.collection_id = null;
+            loadItems();
+        }
+        renderCollections();
     }
 
     async function loadProjects() {
-        try { state.projects = await api('/library/projects'); }
-        catch (e) { state.projects = []; }
+        state.projectsReady = false;
+        try {
+            state.projects = await api('/library/projects');
+            state.projectsReady = true;
+        } catch (e) {
+            console.warn('library/projects failed:', e);
+        }
     }
 
     async function loadTags() {
@@ -183,21 +223,43 @@
     async function loadStats() {
         try {
             const s = await api('/library/stats');
+            state.totalItems = s.total;
             $('libStats').innerHTML = `
                 <div><strong>${s.total}</strong> items</div>
                 <div><strong>${s.with_files}</strong> with PDF</div>
             `;
+            renderCollections();
         } catch (e) {
+            state.totalItems = null;
             $('libStats').textContent = '—';
+            renderCollections();
         }
     }
 
     // ---- Renderers ----
+    function collectionsByParent(collections) {
+        const ids = new Set(collections.map(c => c.id));
+        const byParent = new Map();
+        collections.forEach(c => {
+            const parent = ids.has(c.parent_id) ? c.parent_id : null;
+            if (!byParent.has(parent)) byParent.set(parent, []);
+            byParent.get(parent).push(c);
+        });
+        return byParent;
+    }
+
     function renderList() {
         const list = $('libList');
         const empty = $('libEmpty');
+        if (state.itemsError) {
+            list.innerHTML = '';
+            empty.textContent = `Could not load items: ${state.itemsError}`;
+            empty.style.display = 'block';
+            return;
+        }
         if (!state.items.length) {
             list.innerHTML = '';
+            empty.innerHTML = 'No items yet. Click <strong>New item</strong> or <strong>Import</strong> by DOI/arXiv/ISBN.';
             empty.style.display = 'block';
             return;
         }
@@ -236,14 +298,15 @@
 
     function renderCollections() {
         const ul = $('libCollectionList');
+        if (state.collectionsError) {
+            ul.innerHTML = `<li class="library__error">Could not load collections: ${escapeHtml(state.collectionsError)} <button type="button" class="library__btn library__btn--ghost" id="libRetryCollections">Retry</button></li>`;
+            $('libRetryCollections').addEventListener('click', loadCollections);
+            return;
+        }
 
         // Build parent -> children index (Zotero-style nested tree)
-        const byParent = new Map();
-        state.collections.forEach(c => {
-            const p = c.parent_id ?? null;
-            if (!byParent.has(p)) byParent.set(p, []);
-            byParent.get(p).push(c);
-        });
+        const visible = state.collections.filter(c => state.showArchived || !c.archived);
+        const byParent = collectionsByParent(visible);
 
         const rowHtml = (c, depth) => {
             const children = byParent.get(c.id) || [];
@@ -269,7 +332,7 @@
         };
 
         const roots = byParent.get(null) || [];
-        const all = `<li class="library__col-item ${state.filters.collection_id === null ? 'is-active' : ''}" data-id=""><span class="library__col-caret library__col-caret--empty"></span><span>All items</span><em>${state.items.length}</em></li>`;
+        const all = `<li class="library__col-item ${state.filters.collection_id === null ? 'is-active' : ''}" data-id=""><span class="library__col-caret library__col-caret--empty"></span><span>All items</span><em>${state.totalItems ?? '—'}</em></li>`;
         ul.innerHTML = all + roots.map(c => rowHtml(c, 0)).join('');
 
         ul.querySelectorAll('.library__col-caret[data-toggle-id]').forEach(btn => {
@@ -336,6 +399,7 @@
         if (state.selectedId !== id) return; // another item was selected meanwhile
         state.detailItem = item;
         const authorsStr = (item.authors || []).map(a => escapeHtml(a.name || a)).join(', ');
+        // HTML parsing removes the first newline immediately after a textarea tag.
         det.innerHTML = `
             <div class="library__detail-head">
                 <span class="library__card-type library__card-type--${item.type}">${typeLabel(item.type)}</span>
@@ -400,7 +464,8 @@
                 <div id="libNotes" class="library__notes">
                     ${notes.map(n => `
                         <div class="library__note" data-id="${n.id}">
-                            <textarea class="library__note-body">${escapeHtml(n.body_md)}</textarea>
+                            <textarea class="library__note-body">
+${escapeHtml(n.body_md)}</textarea>
                             <div class="library__note-foot">
                                 <span class="library__hint">${formatTime(n.updated_at)}</span>
                                 <button class="library__btn library__btn--ghost library__note-save">Save</button>
@@ -581,7 +646,12 @@
 
     // ---- Item modal ----
     function openItemModal(id) {
+        if (!state.collectionsReady) {
+            alert('Collections are unavailable. Retry loading them before editing an item.');
+            return;
+        }
         state.editing = id;
+        state.editingAuthors = [];
         const modal = $('libModal');
         $('libModalTitle').textContent = id ? 'Edit item' : 'New item';
         if (id) {
@@ -589,6 +659,7 @@
             const it = state.items.find(x => x.id === id)
                 || (state.detailItem && state.detailItem.id === id ? state.detailItem : null);
             if (!it) return;
+            state.editingAuthors = it.authors || [];
             setActiveChip('lib-modal-type', it.type);
             refreshStatusOptions(it.type, it.status);
             toggleDateFields(it.type);
@@ -618,22 +689,18 @@
         const el = $('libFCollections');
         if (!el) return;
         const sel = new Set((selectedIds || []).map(Number));
-        if (!state.collections.length) {
+        const visible = state.collections.filter(c => state.showArchived || !c.archived || sel.has(c.id));
+        if (!visible.length) {
             el.innerHTML = '<em class="library__hint">No collections yet. Create one from the sidebar.</em>';
             return;
         }
         // Nested tree, mirroring the sidebar order.
-        const byParent = new Map();
-        state.collections.forEach(c => {
-            const p = c.parent_id ?? null;
-            if (!byParent.has(p)) byParent.set(p, []);
-            byParent.get(p).push(c);
-        });
+        const byParent = collectionsByParent(visible);
         const rowHtml = (c, depth) => {
             let html = `
                 <label class="library__chk" style="padding-left:${depth * 1.1}rem">
                     <input type="checkbox" value="${c.id}" ${sel.has(c.id) ? 'checked' : ''}>
-                    <span>${escapeHtml(c.name)}</span>
+                    <span>${escapeHtml(c.name)}${c.archived ? ' (archived)' : ''}</span>
                 </label>`;
             (byParent.get(c.id) || []).forEach(ch => { html += rowHtml(ch, depth + 1); });
             return html;
@@ -669,7 +736,42 @@
         });
     }
 
+    function parseAuthors(text, existing) {
+        const remaining = existing.slice();
+        if (text === remaining.map(a => a.name || a).join(', ')) return remaining;
+        const authors = [];
+        let rest = text.trim();
+        while (rest) {
+            let match = -1;
+            remaining.forEach((author, index) => {
+                const name = author.name || author;
+                const suffix = typeof name === 'string' && rest.startsWith(name)
+                    ? rest.slice(name.length).trimStart() : null;
+                if (suffix !== null && (!suffix || suffix.startsWith(',')) &&
+                    (match < 0 || name.length > (remaining[match].name || remaining[match]).length)) {
+                    match = index;
+                }
+            });
+            if (match >= 0) {
+                const author = remaining.splice(match, 1)[0];
+                rest = rest.slice((author.name || author).length).trimStart();
+                authors.push(author);
+            } else {
+                const comma = rest.indexOf(',');
+                const name = (comma < 0 ? rest : rest.slice(0, comma)).trim();
+                if (name) authors.push({ name });
+                rest = comma < 0 ? '' : rest.slice(comma);
+            }
+            if (rest.startsWith(',')) rest = rest.slice(1).trimStart();
+        }
+        return authors;
+    }
+
     async function saveItemModal() {
+        if (!state.collectionsReady) {
+            alert('Collections are unavailable. Retry loading them before saving.');
+            return;
+        }
         const type = document.querySelector('[data-group="lib-modal-type"] .library__chip.is-active')?.dataset.value || 'paper';
         const title = $('libFTitle').value.trim();
         if (!title) { alert('Title is required'); return; }
@@ -679,7 +781,7 @@
             title,
             year: yearVal ? parseInt(yearVal, 10) : null,
             status: $('libFStatus').value,
-            authors: $('libFAuthors').value.split(',').map(s => ({ name: s.trim() })).filter(a => a.name),
+            authors: parseAuthors($('libFAuthors').value, state.editingAuthors),
             primary_url: $('libFUrl').value.trim() || null,
             summary: $('libFSummary').value.trim() || null,
             tags: $('libFTags').value.split(',').map(s => s.trim()).filter(Boolean),
@@ -701,18 +803,27 @@
     }
 
     // ---- Import modal ----
-    function openImportModal() {
+    function invalidateImport() {
+        state.importRequest++;
         state.importDraft = null;
         state.importPdf = null;
-        $('libImportInput').value = '';
+        state.importValue = null;
         $('libImportPdf').value = '';
         $('libImportPdfName').textContent = '';
         $('libImportPreview').innerHTML = '';
         $('libImportSave').disabled = true;
+    }
+
+    function openImportModal() {
+        invalidateImport();
+        $('libImportInput').value = '';
         $('libImportModal').style.display = 'flex';
         $('libImportInput').focus();
     }
-    function closeImportModal() { $('libImportModal').style.display = 'none'; }
+    function closeImportModal() {
+        invalidateImport();
+        $('libImportModal').style.display = 'none';
+    }
 
     function renderImportPreview(d) {
         $('libImportPreview').innerHTML = `
@@ -729,17 +840,18 @@
     async function fetchImport() {
         const value = $('libImportInput').value.trim();
         if (!value) return;
-        state.importPdf = null;
-        $('libImportPdf').value = '';
-        $('libImportPdfName').textContent = '';
+        invalidateImport();
+        const request = state.importRequest;
         $('libImportPreview').innerHTML = '<div class="library__hint">Fetching…</div>';
-        $('libImportSave').disabled = true;
         try {
             const r = await apiJson('/library/import', 'POST', { value, save: false });
+            if (request !== state.importRequest) return;
             state.importDraft = r.draft;
+            state.importValue = value;
             renderImportPreview(r.draft);
             $('libImportSave').disabled = false;
         } catch (e) {
+            if (request !== state.importRequest) return;
             $('libImportPreview').innerHTML = `<div class="library__error">${escapeHtml(e.message)}</div>`;
         }
     }
@@ -747,6 +859,8 @@
     async function fetchImportPdf(e) {
         const f = e.target.files[0];
         if (!f) return;
+        invalidateImport();
+        const request = state.importRequest;
         state.importPdf = f;
         $('libImportInput').value = '';
         $('libImportPdfName').textContent = f.name;
@@ -757,35 +871,51 @@
             fd.append('file', f);
             fd.append('save', 'false');
             const r = await api('/library/import-pdf', { method: 'POST', body: fd });
+            if (request !== state.importRequest) return;
             state.importDraft = r.draft;
             renderImportPreview(r.draft);
             $('libImportSave').disabled = false;
         } catch (err) {
+            if (request !== state.importRequest) return;
             state.importPdf = null;
             $('libImportPreview').innerHTML = `<div class="library__error">${escapeHtml(err.message)}</div>`;
         }
     }
 
     async function saveImport() {
+        if (!state.importDraft || $('libImportSave').disabled) return;
+        if (!state.importPdf && $('libImportInput').value.trim() !== state.importValue) {
+            invalidateImport();
+            return;
+        }
+        const request = state.importRequest;
+        const pdf = state.importPdf;
+        const value = state.importValue;
+        $('libImportSave').disabled = true;
         try {
             let newId;
-            if (state.importPdf) {
+            if (pdf) {
                 const fd = new FormData();
-                fd.append('file', state.importPdf);
+                fd.append('file', pdf);
                 fd.append('save', 'true');
                 const r = await api('/library/import-pdf', { method: 'POST', body: fd });
                 newId = r.id;
             } else {
-                const value = $('libImportInput').value.trim();
-                if (!value) return;
                 const r = await apiJson('/library/import', 'POST', { value, save: true });
                 newId = r.id;
+            }
+            if (request !== state.importRequest) {
+                await refreshAll();
+                return;
             }
             state.selectedId = newId;
             closeImportModal();
             await refreshAll();
             renderDetail(newId);
-        } catch (e) { alert(`Save failed: ${e.message}`); }
+        } catch (e) {
+            alert(`Save failed: ${e.message}`);
+            if (request === state.importRequest && state.importDraft) $('libImportSave').disabled = false;
+        }
     }
 
     // ---- Collections ----
@@ -806,6 +936,10 @@
     }
 
     function openCollectionModal(col) {
+        if (!state.collectionsReady || !state.projectsReady) {
+            alert('Collections or projects are unavailable. Reload Library before editing collections.');
+            return;
+        }
         state.editingCollection = col || null;
         $('libColModalTitle').textContent = col ? 'Edit collection' : 'New collection';
         $('libColName').value = col ? (col.name || '') : '';
@@ -822,6 +956,9 @@
         const sel = $('libColProject');
         sel.innerHTML = '<option value="">— Not linked to a project —</option>' +
             state.projects.map(p => `<option value="${p.id}">${escapeHtml(p.name)}</option>`).join('');
+        if (col && col.project_id != null && !state.projects.some(p => p.id === col.project_id)) {
+            sel.insertAdjacentHTML('beforeend', `<option value="${col.project_id}">${escapeHtml(col.project_name || `Project #${col.project_id}`)} (inactive)</option>`);
+        }
         sel.value = (col && col.project_id != null) ? String(col.project_id) : '';
         $('libColModalDelete').style.display = col ? 'inline-block' : 'none';
         const archiveBtn = $('libColModalArchive');
@@ -833,6 +970,10 @@
     function closeCollectionModal() { $('libColModal').style.display = 'none'; }
 
     async function saveCollectionModal() {
+        if (!state.collectionsReady || !state.projectsReady) {
+            alert('Collections or projects are unavailable. Reload Library before saving.');
+            return;
+        }
         const name = $('libColName').value.trim();
         if (!name) { alert('Name is required'); return; }
         const projVal = $('libColProject').value;

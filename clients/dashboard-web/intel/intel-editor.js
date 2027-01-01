@@ -172,8 +172,6 @@
       ['/todo', 'Checklist', '- [ ] ${}\n- [ ] ${}', null],
       ['/link', 'Link', '[${text}](${https://})', null],
       ['/concept', 'Link to a concept', '[[${}]]', null],
-      ['/cloze', 'Review cloze (hidden on the card)', '{{c${1:1}::${2:text}}}', null],
-      ['/card', 'Review question / answer card', ':::card\n${Question}\n---\n${Answer}\n:::', null],
       ['/mermaid', 'Mermaid diagram', null, '```mermaid\n' + mermaid.trim() + '\n```\n'],
       ['/chart', 'Plotly chart', null, CHART_TEMPLATE + '\n'],
       ['/excel', 'Excel sheet (formulas)', null, excel + '\n'],

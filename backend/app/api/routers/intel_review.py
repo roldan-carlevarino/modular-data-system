@@ -3,10 +3,12 @@
 Cards come from three sources:
   parsed  cloze / :::card syntax inside a block (synced on every block save)
   enroll  one whole-block recall card, opt-in per block or concept subtree
-  llm     suggested by the local knowledge worker (Ollama) or, when it's offline,
-          by OpenAI; start as 'pending' until approved in the inbox
+  llm     generated automatically for every block by the local knowledge worker
+          (Ollama) or, when it's offline, by OpenAI. Regenerated when the block
+          changes (debounced); still-valid questions keep their history, the rest
+          are 'retired'. Leeches are rewritten by the LLM.
 
-Statuses: active | pending | suspended | leech | orphaned (parsed card whose
+Statuses: active | pending | suspended | leech | orphaned | retired (parsed card whose
 syntax was removed from the block; kept for history, revived if it returns).
 """
 import json
@@ -29,7 +31,8 @@ LEECH_LAPSES = 6
 REQUEUE_WINDOW = timedelta(minutes=20)
 JOB_LEASE_MINUTES = 15
 DAY_START_HOUR = 4
-MAX_LLM_CARDS = 8
+MAX_LLM_CARDS = 12
+AUTOGEN_DELAY = timedelta(minutes=int(os.getenv("CARDS_AUTOGEN_DELAY_MIN", "10")))
 WORKER_OFFLINE_SEC = int(os.getenv("CARDS_WORKER_OFFLINE_SEC", "300"))
 OPENAI_CARDS_MODEL = os.getenv("CARDS_OPENAI_MODEL", "gpt-4o-mini")
 FALLBACK_WORKER_ID = "openai"
@@ -110,6 +113,20 @@ def migrate():
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS knowledge_card_job_status_idx ON knowledge_card_job(status, id)")
         cur.execute("""
+            ALTER TABLE knowledge_card_job
+                ADD COLUMN IF NOT EXISTS not_before TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                ADD COLUMN IF NOT EXISTS priority SMALLINT NOT NULL DEFAULT 0,
+                ADD COLUMN IF NOT EXISTS content_hash TEXT
+        """)
+        # Content hash each block's AI cards were last generated from.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS knowledge_card_gen (
+                block_id INTEGER PRIMARY KEY REFERENCES knowledge_blocks(id) ON DELETE CASCADE,
+                content_hash TEXT NOT NULL,
+                generated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        cur.execute("""
             CREATE TABLE IF NOT EXISTS knowledge_review_settings (
                 id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
                 desired_retention DOUBLE PRECISION NOT NULL DEFAULT 0.9,
@@ -124,6 +141,9 @@ def migrate():
                 last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
         """)
+        # AI cards no longer need approval.
+        cur.execute("UPDATE knowledge_card SET status = 'active' WHERE source = 'llm' AND status = 'pending'")
+        backfill_jobs(cur)
         conn.commit()
     finally:
         conn.close()
@@ -164,7 +184,66 @@ def sync_block_cards(cur, block_id, content):
 
     if "block" in existing:
         _refresh_block_card(cur, block_id, content)
+    maybe_autogen(cur, block_id, content)
     return len(parsed)
+
+
+# ---------- automatic AI generation ----------
+
+def source_hash(content):
+    return intel_cards.content_hash(intel_cards.strip_notes(content or "").strip())
+
+
+def _enqueue(cur, block_id, not_before=None, priority=0):
+    """Queue (or re-time) a generation job. not_before=None means 'as soon as
+    possible'; a later not_before debounces bursts of edits into one job."""
+    if not_before is None:
+        cur.execute("""
+            UPDATE knowledge_card_job
+            SET not_before = LEAST(not_before, NOW()), priority = GREATEST(priority, %s)
+            WHERE block_id = %s AND status = 'pending'
+        """, (priority, block_id))
+    else:
+        cur.execute("""
+            UPDATE knowledge_card_job SET not_before = %s, priority = GREATEST(priority, %s)
+            WHERE block_id = %s AND status = 'pending'
+        """, (not_before, priority, block_id))
+    if cur.rowcount:
+        return 0
+    cur.execute("""
+        INSERT INTO knowledge_card_job (block_id, not_before, priority)
+        VALUES (%s, COALESCE(%s, NOW()), %s)
+    """, (block_id, not_before, priority))
+    return 1
+
+
+def maybe_autogen(cur, block_id, content):
+    """Schedule AI cards when the block's text changed since the last generation."""
+    if not intel_cards.strip_notes(content or "").strip():
+        return
+    cur.execute("SELECT content_hash FROM knowledge_card_gen WHERE block_id = %s", (block_id,))
+    row = cur.fetchone()
+    last = (row["content_hash"] if isinstance(row, dict) else row[0]) if row else None
+    if last != source_hash(content):
+        _enqueue(cur, block_id, datetime.now(timezone.utc) + AUTOGEN_DELAY, priority=1)
+
+
+def backfill_jobs(cur):
+    """Queue every block that never got AI cards (skips recent failures)."""
+    cur.execute("""
+        INSERT INTO knowledge_card_job (block_id)
+        SELECT b.id FROM knowledge_blocks b
+        WHERE COALESCE(TRIM(b.content), '') <> ''
+          AND NOT EXISTS (SELECT 1 FROM knowledge_card_gen g WHERE g.block_id = b.id)
+          AND NOT EXISTS (
+              SELECT 1 FROM knowledge_card_job j
+              WHERE j.block_id = b.id
+                AND (j.status IN ('pending', 'in_progress')
+                     OR (j.status = 'failed' AND j.finished_at > NOW() - INTERVAL '1 day'))
+          )
+        ORDER BY b.id
+    """)
+    return cur.rowcount
 
 
 def _block_meta(cur, block_id):
@@ -444,6 +523,9 @@ def grade_card(card_id: int, payload: dict = Body(...)):
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
         """, (card_id, rating, now, duration, client, log["state_before"],
               log["stability_after"], log["difficulty_after"], log["scheduled_days"]))
+        if status == "leech":
+            # Let the LLM rewrite a card that keeps being forgotten.
+            _enqueue(cur, row["block_id"], None, priority=2)
         if lapse:
             # Forgetting often means a shaky prerequisite: bring it forward.
             cur.execute("""
@@ -472,7 +554,8 @@ def grade_card(card_id: int, payload: dict = Body(...)):
 
 
 @router.get("/review/stats")
-def review_stats(concept_id: Optional[int] = None, project_id: Optional[int] = None):
+def review_stats(background_tasks: BackgroundTasks, concept_id: Optional[int] = None,
+                 project_id: Optional[int] = None):
     conn = _conn()
     try:
         cur = _dict_cur(conn)
@@ -511,6 +594,10 @@ def review_stats(concept_id: Optional[int] = None, project_id: Optional[int] = N
         """, [start, start, now - timedelta(days=30)] + params)
         r = cur.fetchone()
         retention = (r["mature_ok"] / r["mature"]) if r["mature"] else None
+        try:
+            maybe_drain(cur, background_tasks)
+        except psycopg2.Error:
+            conn.rollback()
         return {
             **counts,
             "reviewed_today": r["today"],
@@ -794,9 +881,9 @@ def _claim_job(cur, worker_id):
     cur.execute("""
         WITH nxt AS (
             SELECT id FROM knowledge_card_job
-            WHERE status = 'pending'
+            WHERE (status = 'pending' AND not_before <= NOW())
                OR (status = 'in_progress' AND claimed_at < NOW() - make_interval(mins => %s))
-            ORDER BY id
+            ORDER BY priority DESC, id
             FOR UPDATE SKIP LOCKED
             LIMIT 1
         )
@@ -814,17 +901,27 @@ def _claim_job(cur, worker_id):
         WHERE b.id = %s
     """, (job["block_id"],))
     block = cur.fetchone()
-    cur.execute("SELECT prompt_md FROM knowledge_card WHERE block_id = %s", (job["block_id"],))
-    existing = [r["prompt_md"] for r in cur.fetchall()]
+    cur.execute("""
+        SELECT source, status, prompt_md, answer_md FROM knowledge_card
+        WHERE block_id = %s AND status NOT IN ('retired', 'orphaned')
+        ORDER BY id
+    """, (job["block_id"],))
+    cards = cur.fetchall()
+    content = intel_cards.render_cloze(intel_cards.strip_notes(block["content"] or ""))
+    cur.execute("UPDATE knowledge_card_job SET content_hash = %s WHERE id = %s",
+                (source_hash(block["content"]), job["id"]))
     out = {
         "id": job["id"],
         "block_id": job["block_id"],
         "concept_name": block["concept_name"],
         "block_title": block["name"] or _title_of(block["content"] or ""),
         "block_type": block["block_type"],
-        "content": intel_cards.render_cloze(intel_cards.strip_notes(block["content"] or "")),
-        "existing_prompts": existing[:40],
-        "max_cards": MAX_LLM_CARDS,
+        "content": content,
+        "current_cards": [{"question": c["prompt_md"], "answer": c["answer_md"]} for c in cards
+                          if c["source"] == "llm" and c["status"] != "leech"][:MAX_LLM_CARDS],
+        "failed_cards": [c["prompt_md"] for c in cards if c["source"] == "llm" and c["status"] == "leech"][:10],
+        "existing_prompts": [c["prompt_md"] for c in cards if c["source"] != "llm"][:20],
+        "max_cards": max(2, min(MAX_LLM_CARDS, len(content) // 350 + 2)),
     }
     out["system_prompt"] = intel_cards.CARDS_SYSTEM_PROMPT
     out["prompt"] = intel_cards.build_cards_prompt(out)
@@ -832,26 +929,56 @@ def _claim_job(cur, worker_id):
 
 
 def _store_result(cur, job_id, raw_cards):
-    cur.execute("SELECT block_id FROM knowledge_card_job WHERE id = %s AND status = 'in_progress' FOR UPDATE",
-                (job_id,))
+    """Apply a generated card set for the job's block. Questions the LLM kept
+    verbatim keep their review history; AI cards it dropped are retired."""
+    cur.execute("""
+        SELECT block_id, content_hash FROM knowledge_card_job
+        WHERE id = %s AND status = 'in_progress' FOR UPDATE
+    """, (job_id,))
     row = cur.fetchone()
     if not row:
         raise HTTPException(409, "Job is not in progress")
-    block_id = row["block_id"] if isinstance(row, dict) else row[0]
-    created = 0
-    for c in clean_llm_cards(raw_cards):
+    block_id, gen_hash = (row["block_id"], row["content_hash"]) if isinstance(row, dict) else row
+    cards = clean_llm_cards(raw_cards)
+    created = kept = retired = 0
+    for c in cards:
         cur.execute("""
             INSERT INTO knowledge_card (block_id, card_key, kind, source, status, prompt_md, answer_md, content_hash)
-            VALUES (%s, %s, 'qa', 'llm', 'pending', %s, %s, %s)
-            ON CONFLICT (block_id, card_key) DO NOTHING
+            VALUES (%s, %s, 'qa', 'llm', 'active', %s, %s, %s)
+            ON CONFLICT (block_id, card_key) DO UPDATE SET
+                prompt_md = EXCLUDED.prompt_md,
+                answer_md = EXCLUDED.answer_md,
+                content_hash = EXCLUDED.content_hash,
+                status = CASE WHEN knowledge_card.status IN ('retired', 'pending') THEN 'active'
+                              ELSE knowledge_card.status END,
+                updated_at = NOW()
+            WHERE knowledge_card.source = 'llm'
+            RETURNING (xmax = 0) AS inserted
         """, (block_id, c["key"], c["question"], c["answer"],
               intel_cards.content_hash(c["question"], c["answer"])))
-        created += cur.rowcount
+        r = cur.fetchone()
+        if r is not None:
+            inserted = r["inserted"] if isinstance(r, dict) else r[0]
+            created += 1 if inserted else 0
+            kept += 0 if inserted else 1
+    # An empty answer may just be a bad generation: never wipe existing cards for it.
+    if cards:
+        cur.execute("""
+            UPDATE knowledge_card SET status = 'retired', updated_at = NOW()
+            WHERE block_id = %s AND source = 'llm' AND NOT (card_key = ANY(%s))
+              AND status IN ('active', 'pending', 'leech')
+        """, (block_id, [c["key"] for c in cards]))
+        retired = cur.rowcount
+    if gen_hash:
+        cur.execute("""
+            INSERT INTO knowledge_card_gen (block_id, content_hash, generated_at) VALUES (%s, %s, NOW())
+            ON CONFLICT (block_id) DO UPDATE SET content_hash = EXCLUDED.content_hash, generated_at = NOW()
+        """, (block_id, gen_hash))
     cur.execute("""
         UPDATE knowledge_card_job SET status = 'done', finished_at = NOW(), created_count = %s, error = NULL
         WHERE id = %s
     """, (created, job_id))
-    return created
+    return {"created": created, "kept": kept, "retired": retired}
 
 
 def _fail_job(job_id, error):
@@ -865,6 +992,24 @@ def _fail_job(job_id, error):
         conn.commit()
     finally:
         conn.close()
+
+
+def _claimable_jobs(cur):
+    cur.execute("""
+        SELECT EXISTS (SELECT 1 FROM knowledge_card_job
+                       WHERE (status = 'pending' AND not_before <= NOW())
+                          OR (status = 'in_progress' AND claimed_at < NOW() - make_interval(mins => %s)))
+    """, (JOB_LEASE_MINUTES,))
+    row = cur.fetchone()
+    return bool(row[0] if not isinstance(row, dict) else list(row.values())[0])
+
+
+def maybe_drain(cur, background_tasks):
+    """Hand ready jobs to OpenAI when the local worker is offline."""
+    if _use_openai_fallback(cur) and _claimable_jobs(cur):
+        background_tasks.add_task(drain_with_openai)
+        return True
+    return False
 
 
 def openai_cards(system_prompt, prompt):
@@ -917,24 +1062,16 @@ def drain_with_openai(max_jobs=DRAIN_MAX_JOBS):
 
 @router.post("/cards/generate")
 def enqueue_generation(background_tasks: BackgroundTasks, payload: dict = Body(...)):
+    """Regenerate AI cards now (normally this happens automatically)."""
     conn = _conn()
     try:
         cur = conn.cursor()
         ids = _block_ids_for(cur, payload.get("block_ids"), payload.get("concept_id"))
-        enqueued = 0
         for bid in ids:
-            cur.execute("""
-                INSERT INTO knowledge_card_job (block_id)
-                SELECT %s WHERE NOT EXISTS (
-                    SELECT 1 FROM knowledge_card_job
-                    WHERE block_id = %s AND status IN ('pending', 'in_progress')
-                )
-            """, (bid, bid))
-            enqueued += cur.rowcount
-        fallback = _use_openai_fallback(cur)
+            _enqueue(cur, bid, None, priority=1)
+        enqueued = len(ids)
         conn.commit()
-        if fallback:
-            background_tasks.add_task(drain_with_openai)
+        fallback = maybe_drain(cur, background_tasks)
         return {"ok": True, "enqueued": enqueued, "blocks": len(ids),
                 "provider": "openai" if fallback else "local"}
     except HTTPException:
@@ -952,12 +1089,14 @@ def generation_jobs(background_tasks: BackgroundTasks):
     try:
         cur = _dict_cur(conn)
         cur.execute("""
-            SELECT status, COUNT(*) AS n FROM knowledge_card_job
+            SELECT CASE WHEN status = 'pending' AND not_before > NOW() THEN 'scheduled' ELSE status END AS st,
+                   COUNT(*) AS n
+            FROM knowledge_card_job
             WHERE status IN ('pending', 'in_progress')
                OR finished_at >= NOW() - INTERVAL '1 day'
-            GROUP BY status
+            GROUP BY 1
         """)
-        counts = {r["status"]: r["n"] for r in cur.fetchall()}
+        counts = {r["st"]: r["n"] for r in cur.fetchall()}
         cur.execute("""
             SELECT j.id, j.block_id, j.status, j.error, j.created_count, j.finished_at
             FROM knowledge_card_job j
@@ -969,8 +1108,7 @@ def generation_jobs(background_tasks: BackgroundTasks):
         online = _local_worker_online(cur)
         has_key = bool(os.getenv("OPENAI_API_KEY"))
         # Jobs left behind when the Mac went offline are picked up here.
-        if not online and has_key and (counts.get("pending") or counts.get("in_progress")):
-            background_tasks.add_task(drain_with_openai)
+        maybe_drain(cur, background_tasks)
         return {"counts": counts, "recent_failures": failed,
                 "worker_online": online, "openai_fallback": has_key}
     except Exception as e:
@@ -1024,9 +1162,9 @@ def clean_llm_cards(raw_cards, max_cards=MAX_LLM_CARDS):
 def worker_result(job_id: int, payload: dict = Body(...)):
     conn = _conn()
     try:
-        created = _store_result(_dict_cur(conn), job_id, payload.get("cards"))
+        result = _store_result(_dict_cur(conn), job_id, payload.get("cards"))
         conn.commit()
-        return {"ok": True, "created": created}
+        return {"ok": True, **result}
     except HTTPException:
         conn.rollback()
         raise

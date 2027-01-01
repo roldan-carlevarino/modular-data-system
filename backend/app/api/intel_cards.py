@@ -232,32 +232,47 @@ def llm_card_key(question):
 
 # Prompt shared by the local worker (Ollama) and the OpenAI fallback.
 CARDS_SYSTEM_PROMPT = (
-    "You write high-quality spaced-repetition flashcards from a study note. "
+    "You maintain the spaced-repetition flashcards for one study note. "
     "Return STRICT JSON only, exactly this shape:\n"
     '{"cards": [{"question": string, "answer": string}]}\n'
+    "The list you return REPLACES the note's current AI cards, so return the "
+    "complete set for the note as it is now.\n"
     "Rules:\n"
     "- Write in the SAME LANGUAGE as the note.\n"
     "- One atomic fact per card (minimum information principle). Prefer "
-    "'why'/'how'/'when' questions and definitions over trivia.\n"
+    "'why'/'how'/'when' questions, definitions and formulas over trivia.\n"
     "- The question must be answerable without seeing the note; include the "
     "needed context, but never the answer itself.\n"
     "- Answers are short: one sentence or one formula.\n"
     "- Keep math in LaTeX with $...$ (inline) or $$...$$ (display); copy "
     "formulas exactly from the note.\n"
     "- Only use information from the note. Do not invent facts.\n"
-    "- Do not repeat any of the EXISTING QUESTIONS.\n"
+    "- If a CURRENT CARD is still correct and useful, keep it: copy its question "
+    "EXACTLY, character by character (you may improve its answer). Drop current "
+    "cards the note no longer supports.\n"
+    "- FAILED CARDS are questions the learner keeps forgetting: do not repeat "
+    "them; replace each with 1-2 simpler, more concrete cards.\n"
+    "- Do not duplicate the OTHER CARDS (written by the learner).\n"
+    "- Notes with nothing worth memorising (e.g. only a chart) get an empty list.\n"
     "- Output ONLY the JSON object."
 )
 
 
 def build_cards_prompt(job):
-    existing = "\n".join(f"- {q[:200]}" for q in job.get("existing_prompts") or []) or "(none)"
+    def bullets(items, fmt):
+        return "\n".join(fmt(x) for x in items) or "(none)"
+
+    current = bullets(job.get("current_cards") or [],
+                      lambda c: f"- Q: {c['question'][:300]}\n  A: {c['answer'][:300]}")
+    failed = bullets(job.get("failed_cards") or [], lambda q: f"- {q[:300]}")
+    other = bullets(job.get("existing_prompts") or [], lambda q: f"- {q[:200]}")
     content = (job.get("content") or "")[:6000]
     return (
         f"CONCEPT: {job.get('concept_name') or '(unknown)'}\n"
         f"BLOCK: {job.get('block_title') or '(untitled)'} [{job.get('block_type') or 'note'}]\n\n"
-        f"EXISTING QUESTIONS (do not repeat):\n{existing}\n\n"
         f"NOTE:\n{content}\n\n"
-        f"Write at most {job.get('max_cards') or 8} flashcards (fewer is fine for short "
-        "notes) and answer in JSON."
+        f"CURRENT CARDS (keep valid ones with the exact same question):\n{current}\n\n"
+        f"FAILED CARDS (rewrite, do not repeat):\n{failed}\n\n"
+        f"OTHER CARDS (do not duplicate):\n{other}\n\n"
+        f"Return at most {job.get('max_cards') or 8} cards in JSON."
     )

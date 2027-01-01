@@ -787,9 +787,9 @@ def process_discover(session):
 
 
 # ---------------------------------------------------------------------------
-# Intel flashcards: turn one knowledge block into a few active-recall Q/A
-# cards. The backend stores them as 'pending' until approved in the inbox, and
-# processes the queue itself with OpenAI while this worker is offline.
+# Intel flashcards: the backend keeps every Intel block's Q/A cards up to date
+# (jobs are queued automatically when blocks change). The worker just runs the
+# prompt the backend builds; while it is offline the backend uses OpenAI.
 # ---------------------------------------------------------------------------
 
 def process_cards(session):

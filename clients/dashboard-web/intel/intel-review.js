@@ -4,10 +4,10 @@
 // Card syntax inside a block (mirrors backend/app/api/intel_cards.py):
 //   {{c1::hidden text}}  {{c2::hidden::hint}}      cloze deletions
 //   :::card {#optional-id}\nQuestion\n---\nAnswer\n:::   Q/A card
-// The review itself opens from Healthcare (Memory) and the Home welfare card;
-// inside Intel only the card syntax and the mastery dots remain.
-// Whole blocks can also be enrolled, and the local knowledge worker (or
-// OpenAI while it is offline) can suggest Q/A cards that wait in the inbox.
+// Cards are created and maintained automatically by the AI (local knowledge
+// worker, or OpenAI while it is offline) from every Intel block; the syntax
+// above is still honoured if written by hand. The review opens from
+// Healthcare (Memory) and the Home welfare card; Intel keeps the mastery dots.
 // ============================================================
 
 (function () {
@@ -194,11 +194,6 @@
     return {};
   }
 
-  function scopeConceptId() {
-    const [kind, id] = String(state.scope || 'all').split(':');
-    return kind === 'c' ? Number(id) : null;
-  }
-
   async function loadLists() {
     if (!state.lists) {
       const [concepts, projects] = await Promise.all([
@@ -242,7 +237,6 @@
           el('h2', { id: 'irTitle', class: 'ir-title', text: 'Review' }),
           el('nav', { class: 'ir-tabs', role: 'tablist' }, [
             tabBtn('home', 'Review'),
-            tabBtn('inbox', 'Inbox'),
             tabBtn('stats', 'Stats'),
           ]),
           el('button', { class: 'ir-close', type: 'button', 'aria-label': 'Close review', onclick: close, text: '×' }),
@@ -257,16 +251,11 @@
     return el('button', {
       class: 'ir-tab', type: 'button', role: 'tab', 'data-view': view,
       onclick: () => show(view),
-    }, [label, el('span', { class: 'ir-tab__count', 'data-count': view })]);
+    }, [label]);
   }
 
   function body() {
     return overlay.querySelector('.ir-body');
-  }
-
-  function setTabCount(view, n) {
-    const c = overlay && overlay.querySelector(`[data-count="${view}"]`);
-    if (c) c.textContent = n ? String(n) : '';
   }
 
   function open(view = 'home', opts = {}) {
@@ -298,8 +287,8 @@
     const b = body();
     b.innerHTML = '';
     b.dataset.view = view;
-    ({ home: renderHome, inbox: renderInbox, stats: renderStats, session: renderSession }[view])(b, opts);
-    refreshInboxCount();
+    ({ home: renderHome, stats: renderStats, session: renderSession }[view])(b, opts);
+    refreshCounts();
   }
 
   // ---------------------------------------------------------------
@@ -316,7 +305,6 @@
     ]);
     if (![...scopeSel.options].some(o => o.value === state.scope)) state.scope = 'all';
     scopeSel.value = state.scope;
-    const conceptId = scopeConceptId();
 
     const counts = el('div', { class: 'ir-counts' }, [el('div', { class: 'ir-muted', text: 'Loading…' })]);
     const startBtn = el('button', { class: 'ir-btn ir-btn--primary', type: 'button', disabled: true, text: 'Start review', onclick: startSession });
@@ -325,8 +313,7 @@
       el('div', { class: 'ir-row' }, [el('label', { class: 'ir-label', text: 'Scope' }), scopeSel]),
       counts,
       el('div', { class: 'ir-row ir-row--actions' }, [startBtn]),
-      conceptId ? conceptTools(conceptId) : el('p', { class: 'ir-muted ir-small', text: 'Pick a concept in Scope to enroll its blocks or generate cards with the LLM.' }),
-      syntaxHelp(),
+      aiStatus(),
     ]));
 
     try {
@@ -340,7 +327,7 @@
       if (startBtn.disabled) {
         counts.appendChild(el('p', { class: 'ir-muted ir-small', text: q.due_total || q.new_total
           ? 'Nothing to study right now — new cards may be waiting for their prerequisite block or today\'s new-card limit.'
-          : 'No cards yet. Add {{c1::cloze}} or :::card syntax to a block, enroll blocks, or generate cards.' }));
+          : 'No cards yet — the AI creates them automatically from your Intel blocks.' }));
       } else {
         startBtn.focus();
       }
@@ -358,70 +345,24 @@
     ]);
   }
 
-  function conceptTools(conceptId) {
-    const status = el('p', { class: 'ir-muted ir-small', 'aria-live': 'polite' });
-    const name = conceptName(conceptId) || `#${conceptId}`;
-    const run = (fn) => async () => {
-      try { status.textContent = await fn(); } catch (err) { status.textContent = errMsg(err); }
-    };
-    return el('div', { class: 'ir-tools' }, [
-      el('div', { class: 'ir-label', text: `Concept tools · ${name} (+ children)` }),
-      el('div', { class: 'ir-row ir-row--wrap' }, [
-        el('button', { class: 'ir-btn', type: 'button', text: 'Enroll whole blocks', title: 'One “recall this block” card per block', onclick: run(async () => {
-          const r = await api.post('/knowledge/review/enroll', { concept_id: conceptId });
-          show('home');
-          return `${r.enrolled} of ${r.blocks} blocks enrolled.`;
-        }) }),
-        el('button', { class: 'ir-btn', type: 'button', text: 'Unenroll', title: 'Suspend the whole-block cards (history is kept)', onclick: run(async () => {
-          const r = await api.post('/knowledge/review/unenroll', { concept_id: conceptId });
-          return `${r.suspended} block cards suspended.`;
-        }) }),
-        el('button', { class: 'ir-btn ir-btn--ai', type: 'button', text: '✨ Generate cards (LLM)', onclick: run(async () => {
-          const r = await api.post('/knowledge/cards/generate', { concept_id: conceptId });
-          return queuedMessage(r);
-        }) }),
-      ]),
-      status,
-      jobStatus(),
-    ]);
-  }
-
-  function queuedMessage(r) {
-    if (!r.enqueued) return 'Already queued.';
-    return r.provider === 'openai'
-      ? `${r.enqueued} block(s) queued. The local worker is offline, so OpenAI is generating them — suggestions will appear in the Inbox shortly.`
-      : `${r.enqueued} block(s) queued. The local worker will add suggestions to the Inbox.`;
-  }
-
-  function jobStatus() {
-    const p = el('p', { class: 'ir-muted ir-small' });
+  // What the AI is doing with the cards (generation is fully automatic).
+  function aiStatus() {
+    const p = el('p', { class: 'ir-muted ir-small ir-ai-status', 'aria-live': 'polite' });
     api.get('/knowledge/cards/jobs').then(j => {
       const c = j.counts || {};
-      const waiting = (c.pending || 0) + (c.in_progress || 0);
+      const working = (c.pending || 0) + (c.in_progress || 0);
+      const who = j.worker_online ? 'your Mac' : j.openai_fallback ? 'OpenAI (Mac offline)' : null;
       const parts = [];
-      if (waiting) {
-        parts.push(j.worker_online
-          ? `${waiting} generation job(s) waiting for the local worker`
-          : j.openai_fallback
-            ? `${waiting} generation job(s) running on OpenAI (local worker offline)`
-            : `${waiting} generation job(s) waiting — local worker offline`);
+      if (working) {
+        parts.push(who
+          ? `✨ AI is writing cards for ${working} block(s) on ${who}.`
+          : `✨ ${working} block(s) waiting for the Mac to come back online.`);
       }
-      if (j.recent_failures && j.recent_failures.length) parts.push(`${j.recent_failures.length} failed in the last 24h (${j.recent_failures[0].error || 'error'})`);
-      p.textContent = parts.join(' · ');
+      if (c.scheduled) parts.push(`${c.scheduled} recently edited block(s) will be refreshed shortly.`);
+      if (c.failed) parts.push(`${c.failed} generation(s) failed in the last 24h${j.recent_failures && j.recent_failures[0] ? ` (${j.recent_failures[0].error})` : ''}.`);
+      p.textContent = parts.length ? parts.join(' ') : '✨ Cards are created and kept up to date by the AI from your Intel blocks.';
     }).catch(() => {});
     return p;
-  }
-
-  function syntaxHelp() {
-    const pre = (t) => el('pre', { class: 'ir-code', text: t });
-    return el('details', { class: 'ir-help' }, [
-      el('summary', { text: 'How to write cards inside a block' }),
-      el('p', { text: 'Cloze deletions — one card per number, the rest of the block is context:' }),
-      pre('La varianza es {{c1::$E[(X-\\mu)^2]$}} y su raíz es la {{c2::desviación típica::σ}}.'),
-      el('p', { text: 'Question / answer cards (optional stable id):' }),
-      pre(':::card {#bayes-denominator}\n¿Qué representa P(B) en Bayes?\n---\nLa evidencia, que normaliza el posterior.\n:::'),
-      el('p', { class: 'ir-muted ir-small', text: 'Cards sync every time the block is saved and keep their history while the cloze number / card id stays the same. In the editor type /cloze or /card.' }),
-    ]);
   }
 
   // ---------------------------------------------------------------
@@ -528,7 +469,7 @@
       if (rating > 1) state.session.correct++; else state.session.again++;
       if (res.leech) {
         state.session.leeches++;
-        toast('Forgotten too often — card suspended as a leech. Consider rewriting the block.', 'warn');
+        toast('Forgotten too often — the AI will rewrite this card.', 'warn');
       }
       if (res.requeue) state.queue.push({ ...card, ...res, intervals: res.intervals || card.intervals });
       state.index++;
@@ -565,7 +506,7 @@
         countTile(`${pct}%`, 'recalled'),
         countTile(mins, 'minutes'),
       ]),
-      s.leeches ? el('p', { class: 'ir-small', text: `${s.leeches} leech card(s) suspended — see Inbox › Leeches.` }) : null,
+      s.leeches ? el('p', { class: 'ir-small', text: `${s.leeches} card(s) you keep forgetting were sent to the AI to be rewritten.` }) : null,
       el('div', { class: 'ir-row ir-row--actions' }, [
         el('button', { class: 'ir-btn ir-btn--primary', type: 'button', text: 'Done', onclick: close }),
         el('button', { class: 'ir-btn', type: 'button', text: 'Back to overview', onclick: () => show('home') }),
@@ -604,117 +545,9 @@
     }, 100);
   }
 
-  // ---------------------------------------------------------------
-  // Inbox: LLM suggestions + leeches
-  // ---------------------------------------------------------------
-  async function renderInbox(b) {
-    const list = el('div', { class: 'ir-list' }, [el('p', { class: 'ir-muted', text: 'Loading…' })]);
-    const leechList = el('div', { class: 'ir-list' });
-    const approveAll = el('button', { class: 'ir-btn', type: 'button', text: 'Approve all', hidden: true });
-    b.append(
-      el('div', { class: 'ir-section-head' }, [el('h3', { text: 'Suggested cards' }), approveAll]),
-      el('p', { class: 'ir-muted ir-small', text: 'Generated by the local knowledge worker (or OpenAI while it is offline). Approve to add them to your reviews, edit first, or discard.' }),
-      list,
-      el('h3', { class: 'ir-section-title', text: 'Leeches' }),
-      el('p', { class: 'ir-muted ir-small', text: 'Cards forgotten 6+ times. Rewriting the block usually helps more than repeating.' }),
-      leechList,
-    );
-    try {
-      const [pending, leeches] = await Promise.all([
-        api.get('/knowledge/cards', { query: { status: 'pending' } }),
-        api.get('/knowledge/cards', { query: { status: 'leech' } }),
-      ]);
-      list.innerHTML = '';
-      if (!pending.length) list.appendChild(el('p', { class: 'ir-muted', text: 'Inbox is empty.' }));
-      pending.forEach(c => list.appendChild(inboxItem(c)));
-      approveAll.hidden = pending.length < 2;
-      approveAll.onclick = async () => {
-        approveAll.disabled = true;
-        try {
-          await Promise.all(pending.map(c => api.patch(`/knowledge/cards/${c.id}`, { status: 'active' })));
-          toast(`${pending.length} cards approved`);
-        } catch (err) { toast(errMsg(err), 'error'); }
-        show('inbox');
-      };
-      if (!leeches.length) leechList.appendChild(el('p', { class: 'ir-muted', text: 'No leeches. 🎉' }));
-      leeches.forEach(c => leechList.appendChild(leechItem(c)));
-    } catch (err) {
-      list.innerHTML = '';
-      list.appendChild(el('p', { class: 'ir-error', text: errMsg(err) }));
-    }
-  }
-
-  function cardHeader(c) {
-    return el('div', { class: 'ir-item__head' }, [
-      el('span', { class: 'ir-crumbs', text: crumbsOf(c) }),
-      el('span', { class: `ir-badge ir-badge--${c.kind}`, text: c.kind }),
-    ]);
-  }
-
-  function inboxItem(c) {
-    const q = paper('ir-item__q');
-    const a = paper('ir-item__a');
-    renderRich(q.content, c.prompt_md);
-    renderRich(a.content, c.answer_md);
-    const item = el('div', { class: 'ir-item' }, [cardHeader(c), q.wrap, a.wrap]);
-    const act = (label, cls, fn) => el('button', { class: `ir-btn ir-btn--sm ${cls || ''}`, type: 'button', text: label, onclick: fn });
-    const actions = el('div', { class: 'ir-item__actions' }, [
-      act('✔ Approve', 'ir-btn--primary', async () => {
-        try { await api.patch(`/knowledge/cards/${c.id}`, { status: 'active' }); item.remove(); refreshInboxCount(); }
-        catch (err) { toast(errMsg(err), 'error'); }
-      }),
-      act('✎ Edit', '', () => editInboxItem(c, item)),
-      act('✖ Discard', 'ir-btn--danger', async () => {
-        try { await api.delete(`/knowledge/cards/${c.id}`); item.remove(); refreshInboxCount(); }
-        catch (err) { toast(errMsg(err), 'error'); }
-      }),
-    ]);
-    item.appendChild(actions);
-    return item;
-  }
-
-  function editInboxItem(c, item) {
-    const q = el('textarea', { class: 'ir-textarea', rows: '3', 'aria-label': 'Question' });
-    const a = el('textarea', { class: 'ir-textarea', rows: '4', 'aria-label': 'Answer' });
-    q.value = c.prompt_md;
-    a.value = c.answer_md;
-    const form = el('div', { class: 'ir-item ir-item--edit' }, [
-      cardHeader(c),
-      el('label', { class: 'ir-label', text: 'Question' }), q,
-      el('label', { class: 'ir-label', text: 'Answer' }), a,
-      el('div', { class: 'ir-item__actions' }, [
-        el('button', { class: 'ir-btn ir-btn--sm ir-btn--primary', type: 'button', text: 'Save & approve', onclick: async () => {
-          try {
-            await api.patch(`/knowledge/cards/${c.id}`, { prompt_md: q.value, answer_md: a.value, status: 'active' });
-            form.remove();
-            refreshInboxCount();
-          } catch (err) { toast(errMsg(err), 'error'); }
-        } }),
-        el('button', { class: 'ir-btn ir-btn--sm', type: 'button', text: 'Cancel', onclick: () => form.replaceWith(inboxItem(c)) }),
-      ]),
-    ]);
-    item.replaceWith(form);
-    q.focus();
-  }
-
-  function leechItem(c) {
-    const q = paper('ir-item__q');
-    renderRich(q.content, c.prompt_md);
-    const item = el('div', { class: 'ir-item' }, [cardHeader(c), q.wrap]);
-    item.appendChild(el('div', { class: 'ir-item__actions' }, [
-      el('button', { class: 'ir-btn ir-btn--sm', type: 'button', text: 'Open block', onclick: () => goToBlock(c) }),
-      el('button', { class: 'ir-btn ir-btn--sm', type: 'button', text: 'Reactivate', onclick: async () => {
-        try { await api.patch(`/knowledge/cards/${c.id}`, { status: 'active' }); item.remove(); }
-        catch (err) { toast(errMsg(err), 'error'); }
-      } }),
-    ]));
-    return item;
-  }
-
-  async function refreshInboxCount() {
+  async function refreshCounts() {
     try {
       const s = await api.get('/knowledge/review/stats');
-      setTabCount('inbox', s.pending + s.leeches);
       updateBadge(s.due_now);
     } catch (_) { /* badge is best-effort */ }
   }
@@ -741,8 +574,9 @@
         countTile(s.reviewed_today, 'reviewed today', `${s.minutes_today} min`),
         countTile(retention, 'retention (30d)', `target ${Math.round(s.settings.desired_retention * 100)}%`),
         countTile(s.active, 'active cards'),
-        countTile(s.suspended + s.leeches, 'suspended', s.leeches ? `${s.leeches} leeches` : null),
+        countTile(s.suspended, 'suspended'),
       ]),
+      aiStatus(),
       el('h3', { class: 'ir-section-title', text: 'Next 14 days' }),
       forecastChart(s.forecast),
       el('h3', { class: 'ir-section-title', text: 'Settings' }),
@@ -841,7 +675,7 @@
 
   function refreshAfterReviews() {
     decorateTree();
-    refreshInboxCount();
+    refreshCounts();
     if (window.healthIndex && typeof window.healthIndex.refresh === 'function') window.healthIndex.refresh();
   }
 
@@ -868,7 +702,7 @@
       if (btn) btn.addEventListener('click', () => open('home'));
     });
     if (typeof isAuthenticated === 'function' && isAuthenticated() && !(typeof isDemoUser === 'function' && isDemoUser())) {
-      refreshInboxCount();
+      refreshCounts();
     }
   });
 

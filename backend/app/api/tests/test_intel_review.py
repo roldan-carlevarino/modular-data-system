@@ -182,21 +182,22 @@ class ReviewApiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.ok(c.post("/knowledge/review/enroll", json={"concept_id": root}))["enrolled"], 2)
         self.assertEqual(self.ok(c.post("/knowledge/review/enroll", json={"concept_id": root}))["enrolled"], 0)
 
-        # LLM generation through the worker queue.
+        # Blocks got automatic (debounced) jobs; "generate" makes one ready now, without duplicates.
+        self.assertIsNone(self.ok(c.post("/knowledge/review/worker/claim", json={}))["job"])
         self.assertEqual(self.ok(c.post("/knowledge/cards/generate", json={"block_ids": [b]}))["enqueued"], 1)
-        self.assertEqual(self.ok(c.post("/knowledge/cards/generate", json={"block_ids": [b]}))["enqueued"], 0)
+        self.assertEqual(self.ok(c.post("/knowledge/cards/generate", json={"block_ids": [b]}))["enqueued"], 1)
         job = self.ok(c.post("/knowledge/review/worker/claim", json={"worker_id": "t"}))["job"]
         self.assertEqual(job["block_id"], b)
         self.assertNotIn("{{c1::", job["content"])
-        self.assertIn("¿Raíz de la varianza?", job["prompt"])  # existing cards are listed
+        self.assertIn("OTHER CARDS", job["prompt"])
         self.assertIn("flashcards", job["system_prompt"])
         self.assertIsNone(self.ok(c.post("/knowledge/review/worker/claim", json={}))["job"])
         res = self.ok(c.post(f"/knowledge/review/worker/jobs/{job['id']}/result",
                              json={"cards": [{"question": "¿Qué mide?", "answer": "Dispersión"}]}))
         self.assertEqual(res["created"], 1)
-        pending = self.ok(c.get("/knowledge/cards", params={"status": "pending"}))
-        self.assertEqual(len(pending), 1)
-        self.ok(c.patch(f"/knowledge/cards/{pending[0]['id']}", json={"status": "active", "answer_md": "La dispersión"}))
+        self.assertEqual(self.ok(c.get("/knowledge/cards", params={"status": "pending"})), [])
+        ai = [x for x in self.ok(c.get("/knowledge/cards", params={"block_id": b})) if x["source"] == "llm"]
+        self.assertEqual([x["status"] for x in ai], ["active"])  # no approval step
 
         stats = self.ok(c.get("/knowledge/review/stats"))
         self.assertEqual(stats["reviewed_today"], 2)
@@ -251,6 +252,77 @@ class ReviewApiIntegrationTests(unittest.TestCase):
         db.commit()
         db.close()
 
+    @patch.dict(os.environ, {"OPENAI_API_KEY": ""})
+    def test_ai_managed_cards(self):
+        import psycopg2
+        c = self.c
+        db = psycopg2.connect()
+        sql = lambda q, *a: (db.cursor().execute(q, a), db.commit())
+        claim = lambda: self.ok(c.post("/knowledge/review/worker/claim", json={"worker_id": "mac"}))["job"]
+        result = lambda job, cards: self.ok(c.post(f"/knowledge/review/worker/jobs/{job['id']}/result",
+                                                   json={"cards": cards}))
+        ready = lambda: sql("UPDATE knowledge_card_job SET not_before = NOW() - INTERVAL '1 minute' WHERE status = 'pending'")
+        ai_cards = lambda bid: {x["prompt_md"]: x["status"] for x in self.ok(c.get("/knowledge/cards", params={"block_id": bid}))
+                                if x["source"] == "llm"}
+
+        cid = self.ok(c.post("/knowledge/concepts/new", json={"name": "Auto"}))["id"]
+        bid = self.ok(c.post("/knowledge/block/new", json={
+            "concept_id": cid, "block_type": "definition", "content": "# Entropía\nMide la incertidumbre."}))["id"]
+        # Saving schedules a debounced job; further edits only push it back.
+        self.assertEqual(self.ok(c.get("/knowledge/cards/jobs"))["counts"].get("scheduled"), 1)
+        self.ok(c.put(f"/knowledge/block/{bid}", json={"content": "# Entropía\nMide la incertidumbre (bits)."}))
+        self.assertEqual(self.ok(c.get("/knowledge/cards/jobs"))["counts"].get("scheduled"), 1)
+        self.assertIsNone(claim())
+
+        ready()
+        job = claim()
+        self.assertEqual(job["current_cards"], [])
+        r = result(job, [{"question": "¿Qué mide la entropía?", "answer": "La incertidumbre"},
+                         {"question": "¿En qué unidades?", "answer": "Bits"}])
+        self.assertEqual((r["created"], r["kept"], r["retired"]), (2, 0, 0))
+
+        # Post-it-only changes don't trigger a regeneration; real edits do.
+        self.ok(c.put(f"/knowledge/block/{bid}", json={
+            "content": ":::note\nrepasar\n:::\n# Entropía\nMide la incertidumbre (bits)."}))
+        self.assertIsNone(self.ok(c.get("/knowledge/cards/jobs"))["counts"].get("scheduled"))
+        self.ok(c.put(f"/knowledge/block/{bid}", json={"content": "# Entropía\nMide la incertidumbre en nats."}))
+        ready()
+        job = claim()
+        self.assertEqual(len(job["current_cards"]), 2)
+        self.assertIn("¿En qué unidades?", job["prompt"])
+        r = result(job, [{"question": "¿Qué mide la entropía?", "answer": "La incertidumbre"},
+                         {"question": "¿Qué unidad usa el logaritmo natural?", "answer": "Nats"}])
+        self.assertEqual((r["created"], r["kept"], r["retired"]), (1, 1, 1))
+        self.assertEqual(ai_cards(bid), {"¿Qué mide la entropía?": "active", "¿En qué unidades?": "retired",
+                                         "¿Qué unidad usa el logaritmo natural?": "active"})
+
+        # An empty generation never wipes the existing cards.
+        self.ok(c.post("/knowledge/cards/generate", json={"block_ids": [bid]}))
+        self.assertEqual(result(claim(), [])["retired"], 0)
+
+        # A leech is sent back to the LLM right away to be rewritten.
+        card = next(x for x in self.ok(c.get("/knowledge/cards", params={"block_id": bid}))
+                    if x["prompt_md"] == "¿Qué mide la entropía?")
+        sql("""UPDATE knowledge_card SET state = 2, step = NULL, stability = 10, difficulty = 5, reps = 8,
+               lapses = 5, last_review = NOW() - INTERVAL '10 days', due = NOW() WHERE id = %s""", card["id"])
+        self.assertTrue(self.ok(c.post(f"/knowledge/review/cards/{card['id']}/grade", json={"rating": 1}))["leech"])
+        job = claim()
+        self.assertEqual(job["failed_cards"], ["¿Qué mide la entropía?"])
+        result(job, [{"question": "¿Qué cuantifica la entropía de Shannon?", "answer": "La incertidumbre media"}])
+        self.assertEqual(ai_cards(bid)["¿Qué mide la entropía?"], "retired")
+
+        # Blocks that never got AI cards are queued on startup (idempotent).
+        other = self.ok(c.post("/knowledge/block/new", json={
+            "concept_id": cid, "block_type": "definition", "content": "# Otro\nTexto."}))["id"]
+        sql("DELETE FROM knowledge_card_job WHERE block_id = %s", other)
+        cur = db.cursor()
+        self.assertEqual(intel_review.backfill_jobs(cur), 1)
+        self.assertEqual(intel_review.backfill_jobs(cur), 0)
+        db.commit()
+        sql("DELETE FROM knowledge_blocks WHERE concept_id = %s", cid)
+        sql("DELETE FROM knowledge_concepts WHERE id = %s", cid)
+        db.close()
+
     @patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"})
     def test_openai_fallback_when_local_worker_offline(self):
         import psycopg2
@@ -269,7 +341,7 @@ class ReviewApiIntegrationTests(unittest.TestCase):
             self.assertEqual(r["provider"], "openai")
             self.assertEqual(llm.call_count, 1)
             self.assertIn("Texto 1", llm.call_args.args[1])
-            cards = self.ok(c.get("/knowledge/cards", params={"block_id": b1, "status": "pending"}))
+            cards = self.ok(c.get("/knowledge/cards", params={"block_id": b1, "status": "active"}))
             self.assertEqual([x["source"] for x in cards], ["llm"])
 
             # Mac online (recent claim): jobs stay for the local worker.

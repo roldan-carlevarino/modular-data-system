@@ -147,14 +147,6 @@ body.ir-open { overflow: hidden; }
 }
 .ir-tab:hover { background: var(--bg-hover); }
 .ir-tab.is-active { background: var(--bg-tertiary); color: var(--text-primary); font-weight: 600; }
-.ir-tab__count:not(:empty) {
-  margin-left: 0.35rem;
-  padding: 0 0.35em;
-  border-radius: 999px;
-  background: var(--accent-primary);
-  color: #fff;
-  font-size: 0.68rem;
-}
 .ir-close {
   background: transparent;
   border: none;
@@ -183,7 +175,7 @@ body.ir-open { overflow: hidden; }
 .ir-muted { color: var(--text-tertiary); }
 .ir-small { font-size: 0.8rem; }
 .ir-error { color: var(--color-error); }
-.ir-select, .ir-input, .ir-textarea {
+.ir-select, .ir-input {
   font: inherit;
   font-size: 0.88rem;
   color: var(--text-primary);
@@ -192,7 +184,6 @@ body.ir-open { overflow: hidden; }
   border-radius: var(--radius-md);
   padding: 0.4rem 0.55rem;
 }
-.ir-textarea { width: 100%; box-sizing: border-box; font-family: 'JetBrains Mono', monospace; font-size: 0.82rem; resize: vertical; }
 .ir-btn {
   font: inherit;
   font-size: 0.85rem;
@@ -304,25 +295,9 @@ kbd {
 .ir-secondary { display: flex; justify-content: center; gap: 1rem; margin-top: 0.8rem; }
 .ir-summary h3 { margin: 0 0 0.5rem; }
 
-/* ---- Lists (inbox, block cards) ------------------------------------ */
-.ir-section-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
-.ir-section-head h3, .ir-section-title { margin: 1.2rem 0 0.3rem; font-size: 0.95rem; }
-.ir-section-head h3 { margin-top: 0; }
-.ir-list { display: flex; flex-direction: column; gap: 0.8rem; margin: 0.6rem 0; }
-.ir-item {
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
-  padding: 0.7rem;
-  background: var(--bg-primary);
-}
-.ir-item--suspended, .ir-item--orphaned { opacity: 0.6; }
-.ir-item__head { display: flex; justify-content: space-between; align-items: center; gap: 0.6rem; margin-bottom: 0.5rem; }
-.ir-item .ir-paper { padding: 0.8rem 1.1rem; box-shadow: none; max-height: 30vh; }
-.ir-item .ir-item__a { margin-top: 0.4rem; border-left: 3px solid var(--color-success); }
-.ir-item__actions { display: flex; gap: 0.5rem; margin-top: 0.6rem; flex-wrap: wrap; }
-.ir-item--edit .ir-label { display: block; margin: 0.5rem 0 0.2rem; }
-
 /* ---- Stats ---------------------------------------------------------- */
+.ir-section-title { margin: 1.2rem 0 0.3rem; font-size: 0.95rem; }
+.ir-ai-status { margin-top: 1rem; }
 .ir-forecast {
   display: grid;
   grid-template-columns: repeat(14, 1fr);

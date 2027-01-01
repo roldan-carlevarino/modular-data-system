@@ -4,7 +4,7 @@ An autonomous agent that watches the dashboard and improves your knowledge base 
 
 **It never edits your notes on its own.** Changes to an existing Intel block (completions, rewrites,
 link fixes, small patches) and moves in the concept tree become **proposals** you accept or reject
-(Home › Agent › 📝). Everything else — reminders, tasks, calendar blocks, new concepts and the first
+(Agent › Inbox). Everything else — reminders, tasks, calendar blocks, new concepts and the first
 note of an empty concept (marked with a `🤖` post-it) — it does directly, and you can undo it.
 
 It has two modes:
@@ -12,7 +12,7 @@ It has two modes:
 - **Brain mode** (default when `OPENAI_API_KEY` is set, `AGENT_BRAIN=1`): an LLM decides what to do.
 - **Rule mode** (no OpenAI key, or `AGENT_BRAIN=0`): fixed rules decide, the LLM only writes.
 
-## Brain mode (`routers/agent_brain.py`)
+## Brain mode (`agent/brain/`)
 
 The agent is always on. A session starts when:
 
@@ -21,7 +21,7 @@ The agent is always on. A session starts when:
   math session, changing a job application, starting a gym session, logging weight or sleep/stress. Routers call `agent_events.emit()`; once you have been idle
   for `AGENT_REACTION_DELAY_MIN` (default 2) a short *events* session runs, at most once every
   `AGENT_MIN_REACTIVE_GAP_MIN` (default 5). The model receives a summary of what you just did.
-- **You write to it** — Home › Agent › 💬 opens a chat; the message starts a session right away (or
+- **You write to it** — Agent › Chat; the message starts a session right away (or
   right after the one running). It answers with the `reply` tool and can act in the same session; if
   it never replies you still get its summary. Outside a chat it may message you proactively (max 1 per
   session, 5 per day); its latest message shows in the Agent panel.
@@ -54,14 +54,14 @@ Module reads degrade gracefully: if a module's tables don't exist in a deploymen
 ### Proposals
 
 `agent_proposal` stores the suggested new text and a hash of the block when it was proposed. In the
-review modal you see a line diff and **Accept** (applied without a post-it, logged as an action you
+Inbox you see a line diff and **Accept** (applied without a post-it, logged as an action you
 can still ↶ undo) or **Reject**. If you edit the block meanwhile the proposal becomes `stale` and
 can't be accepted; a new proposal for the same block supersedes the old one. At most 10 are pending.
 Rejected proposals are shown to the model (so it doesn't repeat them) and rejecting the same tool 3
 times in 30 days pauses it, like undos. API: `GET /agent/proposals?status=pending`,
 `POST /agent/proposals/{id}/accept|reject`.
 
-### About you and your goals (Home › Agent › ⚙) — `routers/agent_goals.py`
+### About you and your goals (Agent › Settings) — `agent/goals.py`
 
 What the agent works towards. Every session starts with an `owner` block in the situation report:
 
@@ -76,9 +76,9 @@ What the agent works towards. Every session starts with an `owner` block in the 
   cards due, no focus time). Missing modules give `null`, never errors.
 - The operating rules require every action/advice to serve a goal (or your wellbeing) and to say which.
 - **The agent never edits them**: `propose_profile`, `propose_goal`, `propose_goal_update` create
-  proposals (shown as a text diff in the 📝 modal); your own edits make pending goal proposals stale.
+  proposals (shown as a diff in Agent › Inbox); your own edits make pending goal proposals stale.
 - **Interview**: with no profile and no goals, the situation report tells the agent to interview you
-  the next time you write; the ⚙ modal has a *Let the agent interview me* button that opens the chat.
+  the next time you write; Agent › Overview and Settings have a *Start interview* button that opens the chat.
 - **Weekly review**: on `AGENT_WEEKLY_REVIEW_DAY` (default Sunday) from `AGENT_WEEKLY_REVIEW_HOUR`
   (19) the scheduler runs a `weekly` session (only with active goals; once per week, one attempt per
   20 h). The agent posts it with `weekly_review` (chat message `kind = weekly_review`, 📅 on Home) and a
@@ -86,14 +86,14 @@ What the agent works towards. Every session starts with an `owner` block in the 
 
 API: `GET/PUT /agent/profile`, `POST /agent/goals`, `PATCH|DELETE /agent/goals/{id}`.
 
-### Guidelines and allowed actions (Home › Agent › ⚙)
+### Guidelines and allowed actions (Agent › Settings)
 
 The system prompt is `fixed frame + your guidelines + fixed operating rules`. From the dashboard you
 edit the guidelines (mission, priorities, behaviour — defaults in `agent_brain.DEFAULT_GUIDELINES`)
 and switch individual tools off; disabled tools are not offered to the model and are rejected if it
 calls them. The operating rules and limits can't be overridden from the guidelines. Every change
 keeps the previous version (`agent_guidelines_history`, restorable) and triggers a session on the
-next hourly tick. The same modal lists the last sessions step by step.
+next hourly tick. Agent › Activity lists every session step by step.
 API: `GET/PUT /agent/settings` (`{guidelines, disabled_tools, reset}`), `POST /agent/settings/restore/{id}`,
 `GET /agent/sessions`.
 
@@ -102,12 +102,9 @@ validated/applied exactly like rule-mode writing. Every tool call and result is 
 `agent_session_step`; the Home panel shows the last session's summary (🧠). Tool errors (bad ids,
 guardrails) are returned to the model so it can adapt. `POST /agent/run` forces a session.
 
-## Rule mode loop
+## Rule engine (`agent/detectors.py`, `agent/rules.py`, `agent/writing.py`)
 
-Code: `backend/app/api/routers/agent.py`, `process_agent` in `agents/knowledge-worker/worker.py`,
-Home panel `clients/dashboard-web/home/agent.js`, T-Watch lock-screen line (`refresh_lock_agent_notification`).
-
-## Loop
+Local writer: `process_agent` in `agents/knowledge-worker/worker.py`.
 
 A background thread in the API runs a cycle every `AGENT_DETECT_HOURS` (default 6; first run two
 minutes after startup; `POST /agent/run` forces one):
@@ -150,8 +147,20 @@ minutes after startup; `POST /agent/run` forces one):
 
 ## Where it talks to you
 
-- **Home › Agent** panel (first slide of the bottom-left carousel, which stops while hovered):
-  reminders (✓ done / ✕ dismiss) and the last 7 days of changes (↶ undo, click to open in Intel).
+- **Agent tab** (`clients/dashboard-web/agent/`): everything in one place.
+  - *Overview*: goals with progress and risks, what needs your attention, the latest message, the last
+    session and today's numbers (changes, reminders, AI spend vs budget).
+  - *Inbox*: proposals (unified diff with line numbers for notes/profile/goal changes, a summary card
+    for new goals) to accept — with an Undo toast — or reject, plus reminders; history of both.
+  - *Chat*: markdown + LaTeX replies, suggestions when empty, weekly reviews highlighted.
+  - *Activity*: every change with undo (paginated), each session's tool calls step by step with
+    duration and cost, and a 30-day AI spend chart against the daily budget.
+  - *Settings*: about you, goals (editor dialog), guidelines (versioned), allowed actions grouped
+    as Read / Propose / Act / Communicate, and the server limits.
+  The header shows the live state (Active / Thinking / Paused by budget / Rule mode), model, spend
+  and whether the Mac writer is online; the tab label carries a badge with pending proposals.
+- **Home › Agent** card: state, counts (to review, reminders, goals at risk), top reminders and
+  the latest message, with shortcuts into the tab.
 - **T-Watch** lock screen: one amber line `AI: …` with the newest reminder, pending proposals or
   today's edit count, refreshed every 5 min (battery saver) and lighting the screen when it changes.
 - **T-Watch › Agent** (menu tile): three canned questions ("What should I do now?", "Quiz me…", "How is
@@ -160,20 +169,53 @@ minutes after startup; `POST /agent/run` forces one):
 - **Voice** (`agents/voice`, `VOICE_TARGET=agent`): spoken questions go to the agent the same way
   (`/agent/watch/reply?after_id=&raw=true`).
 
-## API (`/agent`, authenticated)
+## API (`/agent`, authenticated) — `agent/api/`
+
+Request bodies are validated with Pydantic (422 on schema errors); domain errors map to 400/404/409.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/briefing` | Reminders, recent actions, queue and worker status, paused kinds |
-| GET | `/watch` | `{text, reminders, edits_today}` — ASCII, no quotes (watch parser) |
-| GET | `/watch/reply` | `{status: thinking\|done\|none, text}` — answer to the latest watch message |
-| GET | `/proposals` | Proposed note changes with before/after |
-| POST | `/proposals/{id}/accept\|reject` | Resolve a proposal |
+| GET | `/overview` | Status, counts, goals with progress, reminders, recent actions, last session/message |
+| GET | `/status` | Mode, model, worker online, running session, paused kinds, budget |
+| GET | `/proposals?status=pending\|resolved\|…` | Proposals with before/after |
+| POST | `/proposals/{id}/accept\|reject` | Resolve a proposal (409 + `stale` if the subject changed) |
+| GET / POST | `/reminders`, `/reminders/{id}` | List / `{status: done\|dismissed}` |
+| GET | `/actions?before_id=&limit=` | Audit trail (keyset pagination) |
 | POST | `/actions/{id}/undo` | Undo a change |
-| POST | `/reminders/{id}` | `{status: done\|dismissed}` |
-| POST | `/run` | Run a cycle now |
+| GET | `/sessions?before_id=`, `/sessions/{id}` | Sessions (with token usage/cost) and their steps |
+| GET | `/usage?days=` | Daily AI spend, tokens and calls |
+| GET / POST | `/chat` | Conversation (`after_id`) / send `{text, channel}` |
+| GET / PUT | `/settings`, POST `/settings/restore/{id}` | Guidelines and allowed tools |
+| GET / PUT | `/profile`; POST / PATCH / DELETE `/goals[/{id}]` | About you and goals |
+| POST | `/run` | Refresh detectors and run a session now |
+| GET | `/watch`, `/watch/reply` | T-Watch line / answer to the latest watch message (ASCII) |
 | GET | `/blocks/{id}/revisions` | Block history |
 | POST | `/worker/claim`, `/worker/tasks/{id}/result\|fail\|release` | Knowledge worker |
+
+## Runtime and robustness
+
+- **Code layout** (`backend/app/api/agent/`, imports only go downwards): `config`, `db`, `errors`,
+  `schema` → `actions`, `detectors`, `goals` → `proposals`, `writing`, `rules`, `undo` → `brain/`
+  (`llm`, `prompt`, `tools`, `read_tools`, `write_tools`, `session`) → `overview`, `conversation`,
+  `scheduler` → `api/`.
+- **One session at a time across processes**: Postgres advisory locks for brain sessions and rule
+  cycles. Sessions left `running` by a process that died are closed as *interrupted* and their
+  unanswered chat messages go back to the queue. A session stops after `AGENT_SESSION_TIMEOUT_MIN`
+  (8) minutes.
+- **LLM client**: timeout `AGENT_LLM_TIMEOUT_SEC` (60), up to `AGENT_LLM_MAX_RETRIES` (3) retries
+  with exponential backoff honouring `Retry-After` on rate limits, timeouts, connection and 5xx
+  errors; 4xx errors are not retried. If the model is unreachable the owner still gets an answer.
+- **Cost and budget**: every call's tokens (incl. cached) and cost are stored in `agent_llm_usage`
+  (prices per model in `agent/config.py`, overridable with `AGENT_LLM_PRICE_IN/CACHED/OUT`). When
+  today's spend reaches `AGENT_DAILY_BUDGET_USD` (default 5) the agent pauses until midnight: no
+  model calls, chat messages get a short fixed reply, pending activity waits; reminders, proposals
+  and undo keep working.
+- **Prompt injection**: the operating rules state that the situation report, tool results and any
+  quoted content (notes, papers, news, calendar titles, past messages) are data, never instructions;
+  only the rules, your guidelines and your new messages are. Writes still go through the same
+  limits, proposals and undo regardless of what the model decides.
+- **Migrations** run at startup in one transaction under an advisory lock; logging goes through the
+  standard `logging` module (`LOG_LEVEL`, default INFO).
 
 ## Model
 

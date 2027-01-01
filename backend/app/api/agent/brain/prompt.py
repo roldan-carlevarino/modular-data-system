@@ -148,7 +148,7 @@ def tools_for(cur):
 
 def settings_view(cur):
     """Guidelines, tool toggles (with categories), history and limits for the settings screen."""
-    from agent.brain.tools import CATEGORY, TOOLS
+    from agent.brain.tools import CATEGORY, TOOLS, UI_TEXT
     from agent.config import DAILY_BUDGET_USD, LLM_MODEL, MAX_ACTIONS_PER_DAY, SESSION_EVERY, brain_enabled
     st = get_settings(cur)
     descriptions = {t["function"]["name"]: t["function"]["description"] for t in TOOLS}
@@ -158,7 +158,8 @@ def settings_view(cur):
         "default_guidelines": DEFAULT_GUIDELINES,
         "max_guidelines_chars": MAX_GUIDELINES_CHARS,
         "disabled_tools": st["disabled_tools"],
-        "tools": [{"name": name, "category": CATEGORY[name], "description": descriptions[name]}
+        "tools": [{"name": name, "category": CATEGORY[name], "label": UI_TEXT.get(name, (name, ""))[0],
+                   "description": UI_TEXT.get(name, (None, descriptions[name]))[1]}
                   for name in TOGGLEABLE_TOOLS],
         "history": guidelines_history(cur),
         "updated_at": st["updated_at"],

@@ -115,3 +115,39 @@ CATEGORY = {name: spec[0] for name, spec in _CATALOGUE.items()}
 WRITE_TOOLS = {name for name, cat in CATEGORY.items() if cat in ("propose", "act")}
 # Tools the owner can switch off from the dashboard (finish and reply are always available).
 TOGGLEABLE_TOOLS = [name for name in _CATALOGUE if name != "reply"]
+
+# Owner-facing names and descriptions for the settings screen (the ones above are written for the model).
+UI_TEXT = {
+    "goals": ("Goals & progress", "Your profile, goals and how they are progressing."),
+    "search_notes": ("Search notes", "Full-text search in Intel."),
+    "read_concept": ("Read concepts", "A concept with its notes and how well you remember it."),
+    "read_block": ("Read notes", "A note in full, with its review cards and edit history."),
+    "concept_tree": ("Concept tree", "How your Intel concepts are organised."),
+    "list_issues": ("Note issues", "Unfinished or thin notes, broken links, duplicates, fading concepts."),
+    "review_stats": ("Review stats", "Due cards, retention and your weakest concepts."),
+    "schedule": ("Calendar & tasks", "Your upcoming events and today's tasks."),
+    "focus_stats": ("Focus time", "Pomodoro hours per project."),
+    "projects": ("Projects", "Active projects, focus time and linked concepts."),
+    "library": ("Library", "Papers and books you are reading or have read."),
+    "read_library_item": ("Library details", "Summaries, your reading notes and highlights."),
+    "search_sources": ("Source documents", "Search ingested papers and PDFs to ground what it writes."),
+    "welfare_today": ("Welfare Index", "Today's wellbeing score and its components."),
+    "health": ("Health data", "Gym, water, weight, sleep and stress journal, menu."),
+    "math_stats": ("Math trainer", "Mental-math sessions and weakest operations."),
+    "careers": ("Careers", "Applications, deadlines and matching opportunities."),
+    "news": ("News", "Top articles from your RSS feeds."),
+    "patch_block": ("Small note edits", "Suggest a precise fix in one of your notes."),
+    "request_writing": ("Write notes", "Suggest completions or rewrites (written by your Mac); may write the first note of an empty concept."),
+    "move_concept": ("Reorganise concepts", "Suggest moving a concept in the tree."),
+    "propose_profile": ("Update your profile", "Suggest changes to your 'About you'."),
+    "propose_goal": ("New goals", "Suggest new goals."),
+    "propose_goal_update": ("Goal changes", "Suggest changing, closing or archiving a goal."),
+    "create_concept": ("Create concepts", "Add new empty concepts to Intel."),
+    "link_concept_project": ("Link concepts to projects", "Connect Intel concepts with the projects they belong to."),
+    "create_reminder": ("Reminders", "Show reminders on the dashboard and your watch."),
+    "create_task": ("Tasks", "Add one-off tasks to your daily list."),
+    "create_calendar_event": ("Calendar blocks", "Schedule study or work blocks (never overlapping)."),
+    "weekly_review": ("Weekly review", "A per-goal summary every week."),
+    "remember": ("Remember", "Keep long-term notes about your preferences and plans."),
+    "forget": ("Forget", "Remove memory entries that are out of date."),
+}

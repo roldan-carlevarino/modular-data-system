@@ -39,7 +39,8 @@ def weekly_review_is_due(now=None):
     """Scheduler check (own connection; False if the tables are not there yet)."""
     conn = connect()
     try:
-        return weekly_review_due(dict_cursor(conn), now)
+        cur = dict_cursor(conn)
+        return llm.budget_left(cur) > 0 and weekly_review_due(cur, now)
     except psycopg2.Error:
         return False
     finally:
@@ -386,13 +387,16 @@ def maybe_react(now=None):
     try:
         cur = dict_cursor(conn)
         chat = fetch_one(cur, "SELECT COUNT(*) AS n FROM agent_message WHERE role = 'owner' AND status = 'pending'")["n"]
+        over_budget = llm.budget_left(cur) <= 0
         ev = fetch_one(cur, "SELECT COUNT(*) AS n, MAX(created_at) AS last FROM agent_event WHERE session_id IS NULL")
         last_reactive = fetch_one(cur, """SELECT MAX(started_at) AS t FROM agent_session
                                      WHERE trigger = 'events' AND status <> 'skipped'""")["t"]
     finally:
         conn.close()
     if chat:
-        return run_session(trigger="chat")
+        return run_session(trigger="chat")  # answered even over budget (with a fixed message)
+    if over_budget:
+        return None  # events wait until tomorrow instead of retrying every tick
     if ev["n"] and now - ev["last"] >= REACTION_DELAY and \
             (last_reactive is None or now - last_reactive >= MIN_REACTIVE_GAP):
         return run_session(trigger="events")

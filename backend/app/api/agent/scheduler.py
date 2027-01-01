@@ -51,7 +51,7 @@ def start_agent_loop(poll_sec=20, first_delay=120):
         while True:
             try:
                 result = scheduler_tick()
-                if result and result.get("status") not in (None, "skipped", "busy"):
+                if result and result.get("status") not in (None, "skipped", "busy", "budget"):
                     log.info("Agent tick: %s", result.get("status"))
             except Exception:
                 log.exception("Agent tick failed")

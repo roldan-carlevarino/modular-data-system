@@ -104,6 +104,13 @@ class AgentRuntimeTests(AgentDBTestCase):
         self.assertIn("budget", last["text"])
         status = self.ok(c.get("/agent/status"))
         self.assertTrue(status["budget"]["exhausted"])
+        # Pending activity doesn't make the scheduler retry every tick while over budget.
+        self.sql("INSERT INTO agent_event (kind, created_at) VALUES ('block_saved', NOW() - INTERVAL '1 hour')")
+        sessions_before = self.sql("SELECT COUNT(*) FROM agent_session")[0][0]
+        with patch.object(brain_llm, "chat", ScriptedLLM([])) as quiet:
+            self.assertIsNone(brain_session.maybe_react())
+        self.assertEqual(quiet.seen, [])
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM agent_session")[0][0], sessions_before)
 
     def test_budget_reached_mid_session_ends_it_cleanly(self):
         calls = {"n": 0}

@@ -26,6 +26,7 @@
   <link rel="stylesheet" href="map/map.css">
   <link rel="stylesheet" href="system/system.css">
   <link rel="stylesheet" href="ask/ask.css">
+  <link rel="stylesheet" href="agent/agent.css">
 
   <!-- KaTeX -->
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
@@ -55,6 +56,14 @@
   <script defer src="core/core.js"></script>
   <script defer src="home/weather-time.js"></script>
   <script defer src="home/logs.js"></script>
+  <script defer src="agent/ui.js"></script>
+  <script defer src="agent/components.js"></script>
+  <script defer src="agent/views/overview.js"></script>
+  <script defer src="agent/views/inbox.js"></script>
+  <script defer src="agent/views/chat.js"></script>
+  <script defer src="agent/views/activity.js"></script>
+  <script defer src="agent/views/settings.js"></script>
+  <script defer src="agent/agent.js"></script>
   <script defer src="home/agent.js"></script>
   <script defer src="home/featured-rss.js"></script>
   <script defer src="home/theme-switcher.js"></script>
@@ -150,9 +159,11 @@
     <input type="radio" name="tab" id="tab13">
     <input type="radio" name="tab" id="tab14">
     <input type="radio" name="tab" id="tab15">
+    <input type="radio" name="tab" id="tab16">
 
     <div class="tab-labels">
       <label for="tab1">Home</label>
+      <label for="tab16">Agent<span class="agent-tab-badge" id="agentTabBadge" hidden></span></label>
       <label for="tab2">Schedule</label>
       <label for="tab3">Focus</label>
       <label for="tab4">Intel</label>
@@ -1992,6 +2003,11 @@
             <p id="mapStatus" class="map-status" aria-live="polite"></p>
           </div>
         </section>
+      </div>
+
+      <!-- ====== TAB 16: AGENT ====== -->
+      <div class="content c16">
+        <section id="agentApp" class="agent" aria-label="AI agent"></section>
       </div>
 
       <!-- ====== TAB 15: ASK ====== -->

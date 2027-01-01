@@ -122,6 +122,9 @@ class AgentBrainTests(AgentDBTestCase):
         self.assertFalse(st["custom"])
         self.assertEqual(st["guidelines"], brain_prompt.DEFAULT_GUIDELINES)
         self.assertIn("create_calendar_event", [t["name"] for t in st["tools"]])
+        # Every action the owner can toggle has a human label and belongs to a category.
+        self.assertTrue(all(t["label"] != t["name"] and t["category"] in ("read", "propose", "act", "communicate")
+                            for t in st["tools"]))
 
         custom = "Misión: prepárame el examen de Estadística del día 20. Nada de tareas nuevas."
         st = self.ok(c.put("/agent/settings", json={"guidelines": custom,

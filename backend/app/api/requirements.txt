@@ -10,3 +10,4 @@ python-docx
 openai
 python-jose[cryptography]
 bcrypt
+fsrs==6.3.5

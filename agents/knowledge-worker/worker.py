@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Knowledge Engine extraction worker.
+"""Knowledge Engine extraction worker (also generates Intel flashcards).
 
 Runs on a private machine (e.g. a Mac Mini) with Ollama installed. It ONLY
 makes outbound calls: it logs in, polls the backend for extraction jobs, runs
@@ -786,6 +786,97 @@ def process_discover(session):
     return True
 
 
+# ---------------------------------------------------------------------------
+# Intel flashcards: turn one knowledge block into a few active-recall Q/A
+# cards. The backend stores them as 'pending' until approved in the inbox.
+# ---------------------------------------------------------------------------
+
+CARDS_SYSTEM_PROMPT = (
+    "You write high-quality spaced-repetition flashcards from a study note. "
+    "Return STRICT JSON only, exactly this shape:\n"
+    '{"cards": [{"question": string, "answer": string}]}\n'
+    "Rules:\n"
+    "- Write in the SAME LANGUAGE as the note.\n"
+    "- One atomic fact per card (minimum information principle). Prefer "
+    "'why'/'how'/'when' questions and definitions over trivia.\n"
+    "- The question must be answerable without seeing the note; include the "
+    "needed context, but never the answer itself.\n"
+    "- Answers are short: one sentence or one formula.\n"
+    "- Keep math in LaTeX with $...$ (inline) or $$...$$ (display); copy "
+    "formulas exactly from the note.\n"
+    "- Only use information from the note. Do not invent facts.\n"
+    "- Do not repeat any of the EXISTING QUESTIONS.\n"
+    "- Output ONLY the JSON object."
+)
+
+
+def _build_cards_prompt(job):
+    existing = "\n".join(f"- {q[:200]}" for q in job.get("existing_prompts") or []) or "(none)"
+    content = (job.get("content") or "")[:6000]
+    return (
+        f"CONCEPT: {job.get('concept_name') or '(unknown)'}\n"
+        f"BLOCK: {job.get('block_title') or '(untitled)'} [{job.get('block_type') or 'note'}]\n\n"
+        f"EXISTING QUESTIONS (do not repeat):\n{existing}\n\n"
+        f"NOTE:\n{content}\n\n"
+        f"Write at most {job.get('max_cards') or 8} flashcards (fewer is fine for short "
+        "notes) and answer in JSON."
+    )
+
+
+def process_cards(session):
+    """Claim one Intel card-generation job. Returns True if one was handled.
+
+    Claim errors (e.g. backend not deployed yet) must not starve the
+    lower-priority jobs, so only 401 is propagated (to trigger re-login)."""
+    try:
+        r = session.post(
+            f"{API_BASE}/knowledge/review/worker/claim",
+            json={"worker_id": WORKER_ID},
+            timeout=30,
+        )
+        r.raise_for_status()
+        job = r.json().get("job")
+    except requests.HTTPError as e:
+        if e.response is not None and e.response.status_code == 401:
+            raise
+        print(f"[cards] claim failed, skipping: {e}")
+        return False
+    except (requests.RequestException, ValueError) as e:
+        print(f"[cards] claim failed, skipping: {type(e).__name__}: {e}")
+        return False
+    if not job:
+        return False
+    job_id = job["id"]
+    print(f"[cards {job_id}] block {job.get('block_id')} {job.get('block_title')!r}")
+    try:
+        out = _run_ollama_json(CARDS_SYSTEM_PROMPT, _build_cards_prompt(job), interrupt=INTERRUPT)
+        cards = out.get("cards") if isinstance(out, dict) else out
+        rr = session.post(
+            f"{API_BASE}/knowledge/review/worker/jobs/{job_id}/result",
+            json={"cards": cards or [], "model": OLLAMA_MODEL},
+            timeout=60,
+        )
+        rr.raise_for_status()
+        print(f"[cards {job_id}] created {rr.json().get('created')}")
+    except JobInterrupted:
+        print(f"[cards {job_id}] preempted by voice -> released back to queue")
+        try:
+            session.post(f"{API_BASE}/knowledge/review/worker/jobs/{job_id}/release", json={}, timeout=30)
+        except Exception as e:  # noqa: BLE001
+            print(f"[warn] could not release cards job {job_id}: {e}")
+    except Exception as e:  # noqa: BLE001
+        print(f"[cards {job_id}] failed: {e}")
+        try:
+            session.post(
+                f"{API_BASE}/knowledge/review/worker/jobs/{job_id}/fail",
+                json={"error": str(e)[:1000]},
+                timeout=30,
+            )
+        except Exception as e2:  # noqa: BLE001
+            print(f"[warn] could not report cards failure {job_id}: {e2}")
+    return True
+
+
 def careers_orchestrate(session):
     """Drive the full opportunity pipeline once: enqueue a discovery pass, fetch
     new openings from every source, and queue anything unscored. The per-job LLM
@@ -860,9 +951,12 @@ def main():
                 except Exception as e:  # noqa: BLE001
                     print(f"[careers] orchestrate error: {e}")
             try:
-                # Priority: chat turns (human waiting) > careers scoring >
-                # source discovery > extraction > embed backfill.
+                # Priority: chat turns (human waiting) > Intel flashcards
+                # (user-requested) > careers scoring > source discovery >
+                # extraction > embed backfill.
                 handled = process_chat(holder["session"])
+                if not handled:
+                    handled = process_cards(holder["session"])
                 if not handled:
                     handled = process_score(holder["session"])
                 if not handled:

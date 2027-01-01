@@ -43,7 +43,7 @@ modular-data-system/
 | **Calendar** | Calendar and scheduling |
 | **Pomodoro** | Focus/productivity timer |
 | **RSS** | RSS feed aggregation |
-| **Intel** | Intelligence/notes system |
+| **Intel** | Intelligence/notes system with spaced-repetition review (see `docs/intel-review.md`) |
 | **Logs** | Activity logging |
 | **Shopping** | Shopping list management |
 | **Gym** | Workout tracking |
@@ -79,7 +79,7 @@ Also available as standalone scripts:
 ### Hardware Agents
 
 - **T-Watch / T-Watch Ultra**: LilyGo smartwatch integration with WiFi sync and battery saver mode. Copy `secrets.example.h` to `secrets.h` (git-ignored) and fill in your credentials.
-- **Knowledge worker**: Processes knowledge-engine jobs locally
+- **Knowledge worker**: Processes knowledge-engine jobs locally (also suggests Intel review cards via Ollama)
 - **Voice assistant**: Local speech interface to the knowledge chat
 
 ## Getting Started
@@ -123,7 +123,11 @@ Also available as standalone scripts:
 
 The API base URL lives in `core/config.js` (defaults to the Railway deployment). To point the
 dashboard at a local backend, open it with `?api=http://localhost:8000` (remembered in
-localStorage); `?api=default` switches back to production.
+localStorage); `?api=default` switches back to production. Only loopback hosts (`localhost`,
+`127.0.0.1`, `[::1]`) are accepted, so a crafted link can't redirect your login elsewhere.
+
+The anonymous demo login is read-only and limited to the modules listed in
+`DEMO_ALLOWED_PREFIXES` (default `/rss,/math,/library`); every other module returns 403.
 
 Intel's text editors use CodeMirror 6 (`intel/intel-editor.js`) with LaTeX / `/template` /
 `[[concept]]` autocomplete. The library is vendored as a prebuilt bundle in
@@ -132,7 +136,8 @@ CodeMirror, bump the versions in `vendor/codemirror/package.json` and run
 `vendor/codemirror/build.sh` (requires Node.js). Set `localStorage['intel.editor'] = 'plain'` to
 fall back to plain textareas.
 
-Shared helpers in `core/utils.js`: `escapeHtml`, `safeUrl`, the `api` request helper
+Shared helpers in `core/utils.js`: `escapeHtml`, `safeUrl`, `sanitizeHtml` (vendored DOMPurify;
+use it for any rendered markdown / LLM output before `innerHTML`), the `api` request helper
 (`api.get/post/put/patch/delete`), `visibleInterval` (polling paused while the tab is hidden)
 and `loadScript` (on-demand loading of heavy libraries).
 
@@ -149,6 +154,9 @@ cd backend/app/api
 python -m unittest discover tests
 ```
 
+`tests/test_intel_review.py` also has an end-to-end suite that runs against a real Postgres when
+`TEST_DATABASE_URL` points at a **throwaway** database (it drops and recreates the Intel tables).
+
 ## Environment Variables
 
 | Variable | Description |
@@ -158,6 +166,7 @@ python -m unittest discover tests
 | `AUTH_USERNAME` | Admin username |
 | `AUTH_PASSWORD_HASH` | bcrypt hash of the admin password |
 | `DEMO_USERNAME` | Read-only demo user (default `demo`, no password) |
+| `DEMO_ALLOWED_PREFIXES` | API path prefixes the demo user may read (default `/rss,/math,/library`) |
 | `B2_KEY_ID` | Backblaze B2 key ID (for media storage) |
 | `B2_APPLICATION_KEY` | Backblaze B2 application key |
 | `B2_BUCKET_NAME` | Backblaze B2 bucket name |

@@ -5,6 +5,8 @@ import json
 import tempfile
 from typing import List, Optional
 
+from routers.intel_review import sync_block_cards
+
 router = APIRouter(prefix="/knowledge", tags=["Knowledge"]) 
 
 
@@ -29,6 +31,17 @@ def _extract_title(content):
             title = stripped[2:].strip()
             return title or None
     return None
+
+
+def _sync_cards_safely(cur, block_id, content):
+    """Keep review cards in sync with the block; never blocks a save."""
+    cur.execute("SAVEPOINT card_sync")
+    try:
+        sync_block_cards(cur, block_id, content or "")
+        cur.execute("RELEASE SAVEPOINT card_sync")
+    except Exception as e:
+        cur.execute("ROLLBACK TO SAVEPOINT card_sync")
+        print(f"[intel] card sync failed for block {block_id}: {e}")
 
 
 @router.get("/concept/{concept_id}")
@@ -331,6 +344,7 @@ def update_block_content(block_id: int, payload: dict):
         if cur.rowcount == 0:
             raise HTTPException(404, f"Block {block_id} not found")
 
+        _sync_cards_safely(cur, block_id, content)
         conn.commit()
 
         return {"ok": True}
@@ -383,6 +397,7 @@ def create_block(payload: dict):
                 VALUES (%s, %s)
             """, (block_id, project_id))
 
+        _sync_cards_safely(cur, block_id, content)
         conn.commit()
 
         return {"id": block_id}

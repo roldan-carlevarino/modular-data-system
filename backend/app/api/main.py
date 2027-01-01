@@ -14,6 +14,7 @@ from routers.rss import router as rss_router
 from routers.tasks import router as tasks_router
 from routers.pomodoro import router as pomodoro_router
 from routers.intel import router as intel_router
+from routers.intel_review import router as intel_review_router, migrate as intel_review_migrate
 from routers.logs import router as logs_router
 from routers.shopping import router as shopping_router
 from routers.plaza import router as plaza_router
@@ -337,6 +338,11 @@ except Exception as e:
     print(f"[migration] knowledge_engine warning: {e}")
 
 try:
+    intel_review_migrate()
+except Exception as e:
+    print(f"[migration] intel_review warning: {e}")
+
+try:
     careers_migrate()
 except Exception as e:
     print(f"[migration] careers warning: {e}")
@@ -370,6 +376,7 @@ app.include_router(rss_router, dependencies=_auth)
 app.include_router(tasks_router, dependencies=_auth)
 app.include_router(pomodoro_router, dependencies=_auth)
 app.include_router(intel_router, dependencies=_auth)
+app.include_router(intel_review_router, dependencies=_auth)
 app.include_router(logs_router, dependencies=_auth)
 app.include_router(shopping_router, dependencies=_auth)
 app.include_router(plaza_router, dependencies=_auth)

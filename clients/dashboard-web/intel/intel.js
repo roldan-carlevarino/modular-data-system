@@ -461,6 +461,7 @@ function renderConceptTree(concepts) {
   if (searchInput && searchInput.value.trim()) {
     filterConceptTree(searchInput.value.trim());
   }
+  document.dispatchEvent(new CustomEvent("intel:concepts-rendered"));
 }
 
 function pinRootAncestorToTop(conceptId) {
@@ -1475,6 +1476,12 @@ function _contentToHtmlUnsafe(text) {
       return placeholder(mathChunks.length - 1);
     });
 
+  // 1b. Review-card syntax ({{c1::cloze}}, :::card) — see intel-review.js.
+  if (typeof window.renderIntelCardSyntax === 'function') {
+    protected_ = window.renderIntelCardSyntax(protected_);
+    mathChunks.forEach(chunk => { chunk.inner = window.stripIntelCloze(chunk.inner); });
+  }
+
   // 2. Parse markdown
   let html;
   if (typeof marked !== 'undefined') {
@@ -1609,6 +1616,7 @@ async function renderKnowledge(blocks) {
       if (isModifyingContents) {
         headerHtml += ` <button class="edit-btn" data-block-id="${block.id}">Edit</button>`;
         headerHtml += ` <button class="delete-btn" data-block-id="${block.id}">Delete</button>`;
+        headerHtml += ` <button class="block-cards-btn" data-block-id="${block.id}" title="Review cards for this block">Cards</button>`;
       }
       header.innerHTML = headerHtml;
 

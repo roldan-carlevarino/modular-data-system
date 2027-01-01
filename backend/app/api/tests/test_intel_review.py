@@ -1,0 +1,215 @@
+import os
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+import intel_cards
+from routers import intel_review
+
+
+class CardParserTests(unittest.TestCase):
+    TEXT = (
+        ":::note\npostit\n:::\n"
+        "# Varianza\n"
+        "La varianza es {{c1::$E[(X-\\mu)^2]$}} y su raíz es la {{c2::desviación típica::σ}}.\n"
+        "En fórmula: $\\sigma = {{c3::\\sqrt{\\frac{1}{n}\\sum x_i^2}}}$.\n\n"
+        ":::card {#bayes}\n¿Denominador en Bayes?\n---\nLa evidencia $P(B)$.\n:::\n\n"
+        "```\n{{c5::inside code}}\n```\n"
+    )
+
+    def test_parses_clozes_and_qa_but_not_code_or_notes(self):
+        cards = intel_cards.parse_block_cards(self.TEXT)
+        self.assertEqual(set(cards), {"c1", "c2", "c3", "q-bayes"})
+        for c in cards.values():
+            self.assertNotIn("postit", c["prompt_md"] + c["answer_md"])
+
+    def test_cloze_prompt_hides_only_target_and_shows_hint(self):
+        c2 = intel_cards.parse_block_cards(self.TEXT)["c2"]
+        self.assertIn('<span class="cloze-blank">[σ]</span>', c2["prompt_md"])
+        self.assertNotIn("desviación típica", c2["prompt_md"])
+        self.assertIn("$E[(X-\\mu)^2]$", c2["prompt_md"])  # other clozes stay visible
+        self.assertIn('<span class="cloze-reveal">desviación típica</span>', c2["answer_md"])
+
+    def test_cloze_inside_math_uses_boxed_and_keeps_nested_braces(self):
+        c3 = intel_cards.parse_block_cards(self.TEXT)["c3"]
+        self.assertIn("\\boxed{\\text{?}}", c3["prompt_md"])
+        self.assertIn("\\boxed{\\sqrt{\\frac{1}{n}\\sum x_i^2}}", c3["answer_md"])
+
+    def test_qa_key_is_stable_without_explicit_id(self):
+        a = intel_cards.parse_block_cards(":::card\n¿Qué es  X?\n---\nY\n:::")
+        b = intel_cards.parse_block_cards(":::card\n¿qué es x?\n---\nOtra respuesta\n:::")
+        self.assertEqual(set(a), set(b))
+
+    def test_cloze_in_inline_code_is_ignored(self):
+        self.assertEqual(intel_cards.parse_block_cards("Usa `{{c1::x}}` para ocultar"), {})
+
+    def test_malformed_syntax_is_ignored(self):
+        self.assertEqual(intel_cards.parse_block_cards("{{c1::sin cierre\n:::card\nsin separador\n:::"), {})
+
+    def test_block_card_uses_concept_and_title(self):
+        card = intel_cards.block_card(self.TEXT, "Varianza", "Estadística")
+        self.assertIn("Estadística › Varianza", card["prompt_md"])
+        self.assertNotIn("{{c1::", card["answer_md"])
+        self.assertIn("{{c5::inside code}}", card["answer_md"])  # code is left untouched
+
+
+class SchedulingTests(unittest.TestCase):
+    def setUp(self):
+        self.sched = intel_review.make_scheduler(0.9, fuzz=False)
+        self.now = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
+        self.new = {"id": 1, "state": 1, "step": 0, "stability": None, "difficulty": None,
+                    "due": self.now, "last_review": None, "reps": 0, "lapses": 0}
+
+    def test_intervals_increase_with_rating(self):
+        iv = intel_review.preview_intervals(self.sched, self.new, self.now)
+        self.assertLess(iv[1], iv[3])
+        self.assertLess(iv[3], iv[4])
+
+    def test_lapse_counted_only_from_review_state(self):
+        upd, _, lapse = intel_review.apply_review(self.sched, self.new, 1, self.now)
+        self.assertFalse(lapse)
+        review = {**self.new, "state": 2, "step": None, "stability": 10.0, "difficulty": 5.0,
+                  "last_review": self.now - timedelta(days=10), "reps": 5}
+        upd, log, lapse = intel_review.apply_review(self.sched, review, 1, self.now)
+        self.assertTrue(lapse)
+        self.assertEqual(upd["lapses"], 1)
+        self.assertEqual(upd["state"], 3)  # relearning
+        self.assertEqual(log["state_before"], 2)
+
+    def test_interleave_and_merge_new(self):
+        rows = [{"id": i, "concept_id": c} for i, c in enumerate("aaab")]
+        self.assertEqual([r["concept_id"] for r in intel_review.interleave(rows)], list("abaa"))
+        merged = intel_review.merge_new(list(range(8)), ["n1", "n2", "n3"], every=4)
+        self.assertEqual(merged, [0, 1, 2, 3, "n1", 4, 5, 6, 7, "n2", "n3"])
+
+    def test_day_starts_at_4am_local(self):
+        from routers.tz import LOCAL_TZ
+        late = datetime(2027, 1, 2, 2, 30, tzinfo=LOCAL_TZ)
+        self.assertEqual(intel_review.day_start(late), datetime(2027, 1, 1, 4, tzinfo=LOCAL_TZ))
+
+    def test_clean_llm_cards_validates_and_dedupes(self):
+        raw = [{"question": "Q1", "answer": "A"}, {"question": " q1 ", "answer": "B"},
+               {"question": "", "answer": "x"}, "junk", {"front": "Q2", "back": "A2"}]
+        self.assertEqual([c["question"] for c in intel_review.clean_llm_cards(raw)], ["Q1", "Q2"])
+
+
+BASE_SCHEMA = """
+DROP TABLE IF EXISTS knowledge_review_log, knowledge_card_job, knowledge_card,
+    knowledge_review_settings, knowledge_block_projects, knowledge_concept_projects,
+    knowledge_blocks, knowledge_concepts, projects CASCADE;
+CREATE TABLE projects (id SERIAL PRIMARY KEY, name TEXT, parent_id INT, status TEXT DEFAULT 'active');
+CREATE TABLE knowledge_concepts (id SERIAL PRIMARY KEY, name TEXT NOT NULL,
+    parent_concept_id INT REFERENCES knowledge_concepts(id));
+CREATE TABLE knowledge_blocks (id SERIAL PRIMARY KEY, concept_id INT REFERENCES knowledge_concepts(id),
+    block_type TEXT, content TEXT, mode TEXT, exercise_id INT, position INT,
+    depends_on_block_id INT, name TEXT, reviewed BOOLEAN DEFAULT TRUE, priority INT DEFAULT 0,
+    project_id INT);
+CREATE TABLE knowledge_block_projects (block_id INT, project_id INT, PRIMARY KEY (block_id, project_id));
+CREATE TABLE knowledge_concept_projects (concept_id INT, project_id INT, PRIMARY KEY (concept_id, project_id));
+"""
+
+
+@unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "set TEST_DATABASE_URL to run against Postgres")
+class ReviewApiIntegrationTests(unittest.TestCase):
+    """End-to-end over a throwaway Postgres database (tables are dropped!)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import psycopg2
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from routers import intel
+
+        real_connect = psycopg2.connect
+        url = os.environ["TEST_DATABASE_URL"]
+        cls._patch = patch("psycopg2.connect", lambda *a, **k: real_connect(url))
+        cls._patch.start()
+        conn = real_connect(url)
+        conn.cursor().execute(BASE_SCHEMA)
+        conn.commit()
+        conn.close()
+        intel_review.migrate()
+        app = FastAPI()
+        app.include_router(intel.router)
+        app.include_router(intel_review.router)
+        cls.c = TestClient(app)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._patch.stop()
+
+    def ok(self, res, code=200):
+        self.assertEqual(res.status_code, code, res.text)
+        return res.json()
+
+    def test_full_review_flow(self):
+        c = self.c
+        root = self.ok(c.post("/knowledge/concepts/new", json={"name": "Estadística"}))["id"]
+        child = self.ok(c.post("/knowledge/concepts/new", json={"name": "Varianza", "parent_concept_id": root}))["id"]
+        base = self.ok(c.post("/knowledge/block/new", json={
+            "concept_id": root, "block_type": "definition",
+            "content": "# Media\nLa media es {{c1::$\\frac{1}{n}\\sum x_i$}}."}))["id"]
+        b = self.ok(c.post("/knowledge/block/new", json={
+            "concept_id": child, "block_type": "definition",
+            "content": "# Varianza\nEs {{c1::la media de los cuadrados}} y {{c2::σ²}}.\n\n"
+                       ":::card {#raiz}\n¿Raíz de la varianza?\n---\nDesviación típica\n:::"}))["id"]
+        self.ok(c.put(f"/knowledge/block/{b}/relations", json={"depends_on_block_id": base}))
+
+        cards = self.ok(c.get("/knowledge/cards", params={"block_id": b}))
+        self.assertEqual({x["card_key"] for x in cards}, {"c1", "c2", "q-raiz"})
+
+        # Prerequisite gating: child block's new cards wait for the base block.
+        q = self.ok(c.get("/knowledge/review/queue"))
+        self.assertEqual([x["block_id"] for x in q["cards"]], [base])
+        self.assertEqual(set(q["cards"][0]["intervals"]), {"1", "2", "3", "4"})
+
+        g = self.ok(c.post(f"/knowledge/review/cards/{q['cards'][0]['id']}/grade", json={"rating": 3}))
+        self.assertTrue(g["requeue"])  # learning step: due again within minutes
+        # Still learning: the dependent block stays gated.
+        self.assertEqual(self.ok(c.get("/knowledge/review/queue"))["cards"], [])
+        self.ok(c.post(f"/knowledge/review/cards/{g['id']}/grade", json={"rating": 3}))
+        q = self.ok(c.get("/knowledge/review/queue"))
+        self.assertEqual({x["block_id"] for x in q["cards"]}, {b})
+        self.ok(c.post("/knowledge/review/cards/1/grade", json={"rating": 7}), 400)
+
+        # Editing the block: removed cloze is orphaned, history of the rest kept.
+        self.ok(c.put(f"/knowledge/block/{b}", json={"content": "# Varianza\nEs {{c1::la media de los cuadrados}}."}))
+        status = {x["card_key"]: x["status"] for x in self.ok(c.get("/knowledge/cards", params={"block_id": b}))}
+        self.assertEqual(status, {"c1": "active", "c2": "orphaned", "q-raiz": "orphaned"})
+
+        # Whole-block enrollment over a concept subtree, idempotent.
+        self.assertEqual(self.ok(c.post("/knowledge/review/enroll", json={"concept_id": root}))["enrolled"], 2)
+        self.assertEqual(self.ok(c.post("/knowledge/review/enroll", json={"concept_id": root}))["enrolled"], 0)
+
+        # LLM generation through the worker queue.
+        self.assertEqual(self.ok(c.post("/knowledge/cards/generate", json={"block_ids": [b]}))["enqueued"], 1)
+        self.assertEqual(self.ok(c.post("/knowledge/cards/generate", json={"block_ids": [b]}))["enqueued"], 0)
+        job = self.ok(c.post("/knowledge/review/worker/claim", json={"worker_id": "t"}))["job"]
+        self.assertEqual(job["block_id"], b)
+        self.assertNotIn("{{c1::", job["content"])
+        self.assertIsNone(self.ok(c.post("/knowledge/review/worker/claim", json={}))["job"])
+        res = self.ok(c.post(f"/knowledge/review/worker/jobs/{job['id']}/result",
+                             json={"cards": [{"question": "¿Qué mide?", "answer": "Dispersión"}]}))
+        self.assertEqual(res["created"], 1)
+        pending = self.ok(c.get("/knowledge/cards", params={"status": "pending"}))
+        self.assertEqual(len(pending), 1)
+        self.ok(c.patch(f"/knowledge/cards/{pending[0]['id']}", json={"status": "active", "answer_md": "La dispersión"}))
+
+        stats = self.ok(c.get("/knowledge/review/stats"))
+        self.assertEqual(stats["reviewed_today"], 2)
+        self.assertEqual(stats["pending"], 0)
+        mastery = {m["concept_id"]: m for m in self.ok(c.get("/knowledge/review/mastery"))}
+        self.assertIsNotNone(mastery[root]["retrievability"])
+        self.assertIsNone(mastery[child]["retrievability"])
+
+        self.ok(c.put("/knowledge/review/settings", json={"new_per_day": 0}))
+        self.assertEqual(self.ok(c.get("/knowledge/review/queue"))["new_today_remaining"], 0)
+        self.ok(c.put("/knowledge/review/settings", json={"desired_retention": 2}), 400)
+
+        # Deleting the concept tree cascades to cards and jobs.
+        self.ok(c.delete(f"/knowledge/concepts/{root}"))
+        self.assertEqual(self.ok(c.get("/knowledge/cards")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

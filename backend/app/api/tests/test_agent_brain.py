@@ -44,7 +44,7 @@ class AgentBrainTests(unittest.TestCase):
         cls._patch.start()
         conn = real_connect(url)
         cur = conn.cursor()
-        cur.execute("""DROP TABLE IF EXISTS agent_proposal, agent_event, agent_message, agent_settings, agent_guidelines_history,
+        cur.execute("""DROP TABLE IF EXISTS agent_goal_snapshot, agent_goal, agent_profile, agent_proposal, agent_event, agent_message, agent_settings, agent_guidelines_history,
                        agent_session_step, agent_session, agent_memory, agent_task,
                        agent_reminder, agent_action, agent_finding, knowledge_block_revision, knowledge_card_gen,
                        knowledge_worker_heartbeat, pomodoro_focus_log, task_occurrences, task,

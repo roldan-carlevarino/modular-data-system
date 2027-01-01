@@ -179,6 +179,7 @@ python -m unittest discover tests
 | `AGENT_BRAIN` / `AGENT_LLM_MODEL` / `AGENT_SESSION_MINUTES` | LLM-driven agent on/off (default 1, needs `OPENAI_API_KEY`), model (default `gpt-4.1-mini`), session period (default 60) |
 | `AGENT_MAX_STEPS` / `AGENT_MAX_WRITES_PER_SESSION` / `AGENT_MAX_ACTIONS_PER_DAY` | Brain limits (defaults 20 / 6 / 30) |
 | `AGENT_REACTION_DELAY_MIN` / `AGENT_MIN_REACTIVE_GAP_MIN` | Idle minutes before the agent reacts to your activity (default 2) / minimum minutes between reactive sessions (default 5) |
+| `AGENT_WEEKLY_REVIEW_DAY` / `AGENT_WEEKLY_REVIEW_HOUR` | When the agent writes the weekly per-goal review (default 6 = Sunday, from 19:00 local time) |
 | `CARDS_AUTOGEN_POLL_SEC` | How often the API's background scheduler checks the card queue for the OpenAI fallback (default 60, `0` disables) |
 | `CALENDAR_DAY_START_HOUR` / `CALENDAR_DAY_END_HOUR` | Working day window (default 5 / 21) |
 | `CALENDAR_AFTERNOON_HOUR` / `CALENDAR_EVENING_HOUR` | Franja cut-offs (default 12 / 17) |

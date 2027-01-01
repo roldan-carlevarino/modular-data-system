@@ -499,6 +499,17 @@ def accept_proposal(cur, proposal_id):
         raise HTTPException(404, "Proposal not found")
     if p["status"] != "pending":
         raise HTTPException(409, f"Proposal is {p['status']}")
+    if p["kind"] in ("profile_update", "goal_create", "goal_update"):
+        from routers import agent_goals
+        try:
+            undo = agent_goals.accept(cur, p)
+        except ValueError as e:
+            raise HTTPException(409, str(e))
+        action_id = _log_action(cur, {"id": None, "kind": p["tool"], "subject_type": "goal",
+                                      "subject_id": undo.get("goal_id")},
+                                p["kind"], f"Accepted: {p['summary']}", undo, source="proposal", model=p["model"])
+        cur.execute("UPDATE agent_proposal SET status = 'accepted', resolved_at = NOW() WHERE id = %s", (proposal_id,))
+        return action_id
     kind = p["tool"]
     if p["finding_id"]:
         cur.execute("SELECT kind FROM agent_finding WHERE id = %s", (p["finding_id"],))
@@ -682,6 +693,8 @@ def scheduler_tick(now=None):
         reacted = agent_brain.maybe_react(now)
         if reacted:
             return reacted
+        if agent_brain.weekly_review_due(now):
+            return agent_brain.run_session(force=True, trigger="weekly")
         last = _scheduler.get("last_session")
         if last is not None and now - last < agent_brain.SESSION_EVERY:
             return None
@@ -1063,6 +1076,9 @@ def undo_action(cur, action_id):
             if undo.get("after_hash") and intel_cards.content_hash(row["content"] or "") != undo["after_hash"]:
                 raise HTTPException(409, "You edited this note after the agent created it; delete it by hand")
             cur.execute("DELETE FROM knowledge_blocks WHERE id = %s", (undo["block_id"],))
+    elif kind in ("profile_update", "goal_create", "goal_update"):
+        from routers import agent_goals
+        agent_goals.undo(cur, undo)
     elif kind in ("concept_create", "concept_move", "task_create", "calendar_create", "concept_project_link"):
         from routers import agent_brain
         agent_brain.undo(cur, undo)
@@ -1192,9 +1208,15 @@ def briefing(limit: int = 8):
                            "finished_at": s["finished_at"].isoformat() if s["finished_at"] else None}
         except psycopg2.Error:
             cur.execute("ROLLBACK TO SAVEPOINT brain_last")
-        cur.execute("""SELECT id, text, created_at FROM agent_message WHERE role = 'agent'
-                       AND created_at > NOW() - INTERVAL '1 day' ORDER BY id DESC LIMIT 1""")
-        last_msg = cur.fetchone()
+        last_msg = None
+        cur.execute("SAVEPOINT brain_msg")
+        try:
+            cur.execute("""SELECT id, text, kind, created_at FROM agent_message WHERE role = 'agent'
+                           AND created_at > NOW() - INTERVAL '1 day' ORDER BY id DESC LIMIT 1""")
+            last_msg = cur.fetchone()
+            cur.execute("RELEASE SAVEPOINT brain_msg")
+        except psycopg2.Error:
+            cur.execute("ROLLBACK TO SAVEPOINT brain_msg")
         return {
             "mode": "brain" if agent_brain.enabled() else "rules",
             "last_session": session,
@@ -1390,7 +1412,7 @@ def chat_history(after_id: int = 0, limit: int = 50):
     conn = _conn()
     try:
         cur = _dict_cur(conn)
-        cur.execute("""SELECT id, role, text, status, created_at FROM agent_message
+        cur.execute("""SELECT id, role, text, status, kind, created_at FROM agent_message
                        WHERE id > %s ORDER BY id DESC LIMIT %s""", (after_id, max(1, min(limit, 200))))
         msgs = [{**m, "created_at": m["created_at"].isoformat()} for m in reversed(cur.fetchall())]
         cur.execute("""SELECT EXISTS (SELECT 1 FROM agent_session WHERE status = 'running'
@@ -1421,7 +1443,14 @@ def list_proposals(status: str = "pending", limit: int = 20):
             WHERE p.status = %s ORDER BY p.created_at DESC LIMIT %s
         """, (status, max(1, min(limit, 50))))
         out = []
+        from routers import agent_goals
         for r in cur.fetchall():
+            if r["kind"] in ("profile_update", "goal_create", "goal_update"):
+                view = agent_goals.proposal_view(cur, r)
+                out.append({"id": r["id"], "kind": r["kind"], "tool": r["tool"], "summary": r["summary"],
+                            "status": r["status"], "created_at": r["created_at"].isoformat(),
+                            "block_id": None, "concept_id": None, "new_parent": None, **view})
+                continue
             out.append({
                 "id": r["id"], "kind": r["kind"], "tool": r["tool"], "summary": r["summary"], "status": r["status"],
                 "created_at": r["created_at"].isoformat(), "title": r["title"],

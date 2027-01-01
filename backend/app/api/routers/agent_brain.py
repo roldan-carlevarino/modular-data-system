@@ -120,6 +120,8 @@ def migrate():
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
         """)
+        from routers import agent_goals
+        agent_goals.migrate(cur)
         conn.commit()
     finally:
         conn.close()
@@ -151,6 +153,7 @@ def _fn(name, description, properties=None, required=None):
 
 S, I = {"type": "string"}, {"type": "integer"}
 TOOLS = [
+    _fn("goals", "The owner's profile and goals with measured progress (and last week's snapshot).", {}),
     _fn("search_notes", "Full-text search over Intel concepts and blocks.",
         {"query": S, "limit": I}, ["query"]),
     _fn("read_concept", "A concept: its path, children, blocks (content) and recall.", {"concept_id": I}, ["concept_id"]),
@@ -199,6 +202,32 @@ TOOLS = [
         ["title"]),
     _fn("create_calendar_event", "Add an event/time block to the calendar (fails if it overlaps another).",
         {"title": S, "date": S, "start": S, "duration_minutes": I}, ["title", "date", "start"]),
+    _fn("propose_profile", "PROPOSE a new version of the owner's 'about me' text (full text, his voice, concise). "
+        "He reviews it.", {"about": S, "reason": S}, ["about", "reason"]),
+    _fn("propose_goal", "PROPOSE a new goal for the owner (priority 1 = highest; target_date YYYY-MM-DD; optional "
+        "metric to measure it; link the Intel concepts / projects / job applications it depends on). He reviews it.",
+        {"title": S, "description": S, "area": {"type": "string", "enum": ["study", "career", "health", "project", "personal"]},
+         "priority": {"type": "integer", "enum": [1, 2, 3]}, "target_date": S,
+         "metric_type": {"type": "string", "enum": ["recall", "focus_hours_per_week", "gym_sessions_per_week",
+                                                    "sleep_hours_avg", "math_score_per_min", "applications_sent",
+                                                    "weight_kg"]},
+         "metric_target": {"type": "number"},
+         "concept_ids": {"type": "array", "items": I}, "project_ids": {"type": "array", "items": I},
+         "application_ids": {"type": "array", "items": I}, "reason": S}, ["title", "area", "reason"]),
+    _fn("propose_goal_update", "PROPOSE changes to an existing goal (only the fields that change; status done or "
+        "archived to close it). He reviews it.",
+        {"goal_id": I, "status": {"type": "string", "enum": ["active", "done", "archived"]}, **{"title": S, "description": S, "area": {"type": "string", "enum": ["study", "career", "health", "project", "personal"]},
+         "priority": {"type": "integer", "enum": [1, 2, 3]}, "target_date": S,
+         "metric_type": {"type": "string", "enum": ["recall", "focus_hours_per_week", "gym_sessions_per_week",
+                                                    "sleep_hours_avg", "math_score_per_min", "applications_sent",
+                                                    "weight_kg"]},
+         "metric_target": {"type": "number"},
+         "concept_ids": {"type": "array", "items": I}, "project_ids": {"type": "array", "items": I},
+         "application_ids": {"type": "array", "items": I}, "reason": S}},
+        ["goal_id", "reason"]),
+    _fn("weekly_review", "Post the weekly review to the owner (markdown, concise): per active goal the progress "
+        "vs last week, what is at risk and the single next step; then the plan for the week. Once a week.",
+        {"text": S}, ["text"]),
     _fn("remember", "Save a note in your long-term memory (owner preferences, plans across sessions).",
         {"text": S}, ["text"]),
     _fn("forget", "Delete a memory entry that is obsolete.", {"memory_id": I}, ["memory_id"]),
@@ -208,7 +237,8 @@ TOOLS = [
     _fn("finish", "End the session with a one-sentence summary of what you did and why.", {"summary": S}, ["summary"]),
 ]
 WRITE_TOOLS = {"patch_block", "request_writing", "create_concept", "move_concept", "create_reminder",
-               "create_task", "create_calendar_event", "link_concept_project"}
+               "create_task", "create_calendar_event", "link_concept_project", "propose_profile", "propose_goal",
+               "propose_goal_update"}
 # Tools the owner can switch off from the dashboard (finish is always available).
 TOGGLEABLE_TOOLS = [t["function"]["name"] for t in TOOLS if t["function"]["name"] not in ("finish", "reply")]
 
@@ -289,6 +319,8 @@ His Intel notes are his personal study notes: read them freely, but only propose
 is clearly worth it. He decides on every edit.
 
 Priorities:
+- His goals (see "owner" in the situation report): work towards the high-priority ones and those with close
+  deadlines or at risk. If he has no goals yet, getting to know him comes first.
 - Knowledge he is forgetting (weak concepts, cards he keeps failing).
 - Unfinished notes on topics he is studying right now.
 - Projects he works on (pomodoro) without documenting what he learns.
@@ -321,6 +353,10 @@ call finish. When he writes to you, answer with reply (he is waiting), then act 
 
 FRAME_FOOTER = """
 === OPERATING RULES (always apply, even if the guidelines say otherwise) ===
+- Everything you do should serve one of his goals or his wellbeing; when you create a reminder, task or
+  event or give advice, say which goal it serves. His profile and goals are his: change them only with
+  propose_profile / propose_goal / propose_goal_update (he accepts or rejects), e.g. when he tells you
+  something new, a goal is clearly done or abandoned, or a goal lacks links/metric/date.
 - You never edit the owner's existing notes or reorganise his concept tree yourself: patch_block,
   request_writing(complete|rewrite) and move_concept only create PROPOSALS he accepts or rejects.
   Don't repeat proposals he rejected; don't pile up proposals (max 10 pending).
@@ -779,6 +815,59 @@ def t_link_concept_project(cur, concept_id, project_id):
     return {"ok": True, "action_id": action_id}
 
 
+def t_goals(cur):
+    from routers import agent_goals
+    return {"about_owner": agent_goals.get_about(cur)["about"] or None,
+            "goals": agent_goals.goals_with_progress(cur, include_inactive=True, snapshots=True)}
+
+
+def _goal_fields(args):
+    fields = {k: v for k, v in args.items() if k not in ("reason", "metric_type", "metric_target", "goal_id")}
+    if "metric_type" in args:
+        fields["metric"] = {"type": args["metric_type"], "target": args.get("metric_target")}
+    return fields
+
+
+def t_propose_profile(cur, about, reason):
+    from routers import agent_goals
+    return _proposal(agent_goals.propose_profile, cur, about, reason, "brain", LLM_MODEL)
+
+
+def t_propose_goal(cur, title, area, reason, **args):
+    from routers import agent_goals
+    fields = _goal_fields({"title": title, "area": area, **args})
+    return _proposal(agent_goals.propose_goal, cur, fields, f"New goal «{title}»: {reason}",
+                     source="brain", model=LLM_MODEL)
+
+
+def t_propose_goal_update(cur, goal_id, reason, **args):
+    from routers import agent_goals
+    return _proposal(agent_goals.propose_goal, cur, _goal_fields(args), reason, goal_id=goal_id,
+                     source="brain", model=LLM_MODEL)
+
+
+def t_weekly_review(cur, text):
+    from routers import agent_goals
+    text = (text or "").strip()
+    if len(text) < 40:
+        raise ToolError("the review is too short")
+    try:
+        return {"ok": True, "message_id": agent_goals.save_weekly_review(cur, text, _ctx.get("session_id"))}
+    except ValueError as e:
+        raise ToolError(str(e))
+
+
+def weekly_review_due(now=None):
+    from routers import agent_goals
+    conn = agent._conn()
+    try:
+        return agent_goals.weekly_review_due(agent._dict_cur(conn), now)
+    except psycopg2.Error:
+        return False
+    finally:
+        conn.close()
+
+
 def t_create_reminder(cur, text, block_id=None, concept_id=None):
     text = re.sub(r"\s+", " ", text or "").strip()
     if not text or len(text) > 160:
@@ -902,7 +991,8 @@ HANDLERS = {
     "schedule": t_schedule, "focus_stats": t_focus_stats, "library": t_library, "welfare_today": t_welfare_today,
     "read_library_item": t_read_library_item, "search_sources": t_search_sources, "health": t_health,
     "math_stats": t_math_stats, "careers": t_careers, "projects": t_projects, "news": t_news,
-    "link_concept_project": t_link_concept_project,
+    "link_concept_project": t_link_concept_project, "goals": t_goals, "propose_profile": t_propose_profile,
+    "propose_goal": t_propose_goal, "propose_goal_update": t_propose_goal_update, "weekly_review": t_weekly_review,
     "patch_block": t_patch_block, "request_writing": t_request_writing, "create_concept": t_create_concept,
     "move_concept": t_move_concept, "create_reminder": t_create_reminder, "create_task": t_create_task,
     "create_calendar_event": t_create_calendar_event, "remember": t_remember, "forget": t_forget,
@@ -970,7 +1060,15 @@ def _state_fingerprint(cur):
 
 def situation(cur):
     """Compact report the model starts each session with."""
+    from routers import agent_goals
     out = {"now": local_now().strftime("%A %Y-%m-%d %H:%M")}
+    cur.execute("SAVEPOINT owner_block")
+    try:
+        out["owner"] = agent_goals.situation_block(cur)
+        cur.execute("RELEASE SAVEPOINT owner_block")
+    except Exception as e:  # goals must never break a session
+        cur.execute("ROLLBACK TO SAVEPOINT owner_block")
+        out["owner"] = {"error": f"could not load profile/goals: {e}"}
     out["intel"] = _one(cur, """SELECT (SELECT COUNT(*) FROM knowledge_concepts) AS concepts,
                                       (SELECT COUNT(*) FROM knowledge_blocks) AS blocks""")
     out["issues_by_kind"] = {r["kind"]: r["n"] for r in _rows(cur, """
@@ -1124,6 +1222,10 @@ def _run_session(force, trigger):
         ]
         ev = summarize_events(events)
         wake = [f"WAKE-UP REASON: {_ctx['trigger']}"]
+        if trigger == "weekly":
+            wake.append("IT IS TIME FOR THE WEEKLY REVIEW. Use the goals tool (it includes last week's snapshot), "
+                        "look at what happened this week, then post it with weekly_review (in Spanish). You may "
+                        "then plan next week (tasks/events/reminders) and propose goal changes if needed.")
         if ev:
             wake.append("WHAT THE OWNER JUST DID:\n" + json.dumps(ev, default=_jsonable, ensure_ascii=False))
         if inbox:

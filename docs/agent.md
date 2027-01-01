@@ -61,6 +61,31 @@ Rejected proposals are shown to the model (so it doesn't repeat them) and reject
 times in 30 days pauses it, like undos. API: `GET /agent/proposals?status=pending`,
 `POST /agent/proposals/{id}/accept|reject`.
 
+### About you and your goals (Home › Agent › ⚙) — `routers/agent_goals.py`
+
+What the agent works towards. Every session starts with an `owner` block in the situation report:
+
+- **About you** (`agent_profile`): free text — who you are, what you study/work on, how you like to work.
+- **Goals** (`agent_goal`): title, area (study/career/health/project/personal), priority 1–3, target date,
+  optional **metric** and links to Intel concepts, projects and job applications. Up to 12 active.
+- **Measured progress** per goal, from dashboard data: recall / notes / cards due / open issues of the
+  linked concepts (and their sub-concepts), focus hours on the linked projects (7 and 30 days), status
+  and deadlines of the linked applications, and the metric: `recall`, `focus_hours_per_week`,
+  `gym_sessions_per_week`, `sleep_hours_avg`, `math_score_per_min`, `applications_sent`, `weight_kg`.
+  Simple risk signals are added (deadline close with the metric far from target, low recall, many
+  cards due, no focus time). Missing modules give `null`, never errors.
+- The operating rules require every action/advice to serve a goal (or your wellbeing) and to say which.
+- **The agent never edits them**: `propose_profile`, `propose_goal`, `propose_goal_update` create
+  proposals (shown as a text diff in the 📝 modal); your own edits make pending goal proposals stale.
+- **Interview**: with no profile and no goals, the situation report tells the agent to interview you
+  the next time you write; the ⚙ modal has a *Let the agent interview me* button that opens the chat.
+- **Weekly review**: on `AGENT_WEEKLY_REVIEW_DAY` (default Sunday) from `AGENT_WEEKLY_REVIEW_HOUR`
+  (19) the scheduler runs a `weekly` session (only with active goals; once per week, one attempt per
+  20 h). The agent posts it with `weekly_review` (chat message `kind = weekly_review`, 📅 on Home) and a
+  progress snapshot per goal is stored (`agent_goal_snapshot`) so next week's review can compare.
+
+API: `GET/PUT /agent/profile`, `POST /agent/goals`, `PATCH|DELETE /agent/goals/{id}`.
+
 ### Guidelines and allowed actions (Home › Agent › ⚙)
 
 The system prompt is `fixed frame + your guidelines + fixed operating rules`. From the dashboard you

@@ -18,6 +18,7 @@ from routers.intel import router as intel_router
 from routers.intel_review import router as intel_review_router, migrate as intel_review_migrate, start_autogen_loop
 from routers.agent import router as agent_router, migrate as agent_migrate, start_agent_loop
 from routers.agent_brain import migrate as agent_brain_migrate
+from routers.agent_goals import router as agent_goals_router
 from routers.logs import router as logs_router
 from routers.shopping import router as shopping_router
 from routers.plaza import router as plaza_router
@@ -396,6 +397,7 @@ app.include_router(pomodoro_router, dependencies=_auth)
 app.include_router(intel_router, dependencies=_auth)
 app.include_router(intel_review_router, dependencies=_auth)
 app.include_router(agent_router, dependencies=_auth)
+app.include_router(agent_goals_router, dependencies=_auth)
 app.include_router(logs_router, dependencies=_auth)
 app.include_router(shopping_router, dependencies=_auth)
 app.include_router(plaza_router, dependencies=_auth)

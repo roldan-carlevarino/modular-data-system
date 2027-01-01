@@ -622,3 +622,28 @@
 .agent-proposal__line.is-skip { opacity: 0.5; font-style: italic; }
 .agent-proposal__actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
 .agent-proposal__actions button { padding: 0.4rem 0.9rem; font-size: 0.82rem; }
+
+/* Agent: about you & goals */
+.agent-goals { display: grid; gap: 0.5rem; }
+.agent-goals__interview { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem;
+  padding: 0.5rem 0.7rem; border: 1px dashed var(--border-color); border-radius: 8px; font-size: 0.85rem; }
+.agent-goals__interview .btn-primary { padding: 0.4rem 0.9rem; font-size: 0.82rem; }
+.agent-goal { border: 1px solid var(--border-color); border-radius: 8px; padding: 0.55rem 0.7rem; display: grid; gap: 0.25rem; }
+.agent-goal.is-inactive { opacity: 0.55; }
+.agent-goal__head { display: flex; justify-content: space-between; gap: 0.6rem; align-items: baseline; flex-wrap: wrap; }
+.agent-goal__title { font-weight: 600; }
+.agent-goal__bar { height: 6px; border-radius: 3px; background: rgba(127, 127, 127, 0.2); overflow: hidden; }
+.agent-goal__fill { height: 100%; background: var(--accent-color, #3fb6d0); }
+.agent-goal__fact { font-size: 0.8rem; color: var(--text-secondary); white-space: pre-wrap; }
+.agent-goal__risk { font-size: 0.8rem; color: #e0a341; }
+.agent-goal__actions { display: flex; gap: 0.3rem; justify-content: flex-end; }
+.agent-goal__actions .home-agent__btn { width: auto; padding: 0.15rem 0.5rem; font-size: 0.75rem; }
+.agent-goals__form { display: grid; gap: 0.45rem; border: 1px solid var(--border-color); border-radius: 8px; padding: 0.7rem; }
+.agent-goals__grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.5rem; }
+.agent-goals__field { display: grid; gap: 0.2rem; font-size: 0.78rem; color: var(--text-secondary); }
+.agent-goals__field .agent-settings__select, .agent-goals__field .agent-settings__text { width: 100%; box-sizing: border-box; }
+.agent-goals__form .btn-primary, .agent-goals__form .btn-secondary { padding: 0.4rem 0.9rem; font-size: 0.82rem; }
+.agent-chat__msg.is-weekly { white-space: pre-wrap; border-left: 3px solid var(--accent-color, #3fb6d0); }
+.agent-goals__interview[hidden], .agent-goals__form[hidden] { display: none; }
+#agentAbout { min-height: 0; height: auto; }
+.agent-goals__form .agent-settings__text { min-height: 0; }

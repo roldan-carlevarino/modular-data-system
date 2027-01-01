@@ -78,10 +78,29 @@
       <div class="rel-modal healthcare-modal healthcare-modal--large agent-settings__modal" role="dialog"
            aria-modal="true" aria-labelledby="agentSettingsTitle">
         <div class="rel-header">
-          <span class="rel-title" id="agentSettingsTitle">Agent guidelines</span>
+          <span class="rel-title" id="agentSettingsTitle">Agent</span>
           <button class="rel-close" type="button" aria-label="Close">&#x2715;</button>
         </div>
         <div class="healthcare-modal-body agent-settings__body">
+          <h4 class="agent-settings__label">About you</h4>
+          <div class="agent-goals__interview" data-role="interview" hidden>
+            <span>The agent doesn't know you yet.</span>
+            <button type="button" class="btn-primary" data-action="interview">Let the agent interview me</button>
+          </div>
+          <textarea id="agentAbout" class="agent-settings__text" rows="5" spellcheck="false"
+            placeholder="Who you are, what you study or work on, what matters to you, how you like to work…"></textarea>
+          <div class="agent-settings__row">
+            <button type="button" class="btn-primary" data-action="save-about">Save</button>
+            <span class="agent-settings__status" data-role="about-status" aria-live="polite"></span>
+          </div>
+          <h4 class="agent-settings__label">Goals</h4>
+          <div data-role="goals" class="agent-goals"></div>
+          <div class="agent-settings__row">
+            <button type="button" class="btn-secondary" data-action="add-goal">+ Add goal</button>
+            <span class="agent-settings__hint" data-role="weekly"></span>
+          </div>
+          <form class="agent-goals__form" data-role="goal-form" hidden></form>
+          <h4 class="agent-settings__label">Guidelines</h4>
           <p class="agent-settings__meta" data-role="meta"></p>
           <label class="agent-settings__label" for="agentGuidelines">What the agent should aim for and how to behave</label>
           <textarea id="agentGuidelines" class="agent-settings__text" rows="14" spellcheck="false"></textarea>
@@ -110,6 +129,12 @@
       if (e.key === 'Escape' && modal.style.display !== 'none') closeModal();
     });
     modal.querySelector('[data-action="save"]').addEventListener('click', () => save());
+    modal.querySelector('[data-action="save-about"]').addEventListener('click', saveAbout);
+    modal.querySelector('[data-action="add-goal"]').addEventListener('click', () => editGoal(null));
+    modal.querySelector('[data-action="interview"]').addEventListener('click', () => {
+      closeModal();
+      openChat('Entrevístame para conocerme y definir mis objetivos.');
+    });
     modal.querySelector('[data-action="reset"]').addEventListener('click', () => {
       if (confirm('Restore the default guidelines? The current ones stay in the version history.')) save({ reset: true });
     });
@@ -164,6 +189,200 @@
     }
   }
 
+  // ---------------------------------------------------------------
+  // About you & goals: what the agent works towards. It only proposes changes.
+  // ---------------------------------------------------------------
+  let profile = null;
+  const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+
+  function pct(v) { return v == null ? '—' : `${Math.round(v * 100)} %`; }
+
+  function goalMeta(g) {
+    const parts = [g.area, `P${g.priority}`];
+    if (g.target_date) {
+      const dl = g.progress ? g.progress.days_left : null;
+      parts.push(dl == null ? g.target_date : dl >= 0 ? `${g.target_date} (${dl} d left)` : `${g.target_date} (passed)`);
+    }
+    if (g.status !== 'active') parts.push(g.status);
+    if (g.created_by === 'agent') parts.push('🤖');
+    return parts.join(' · ');
+  }
+
+  function goalFacts(p) {
+    const facts = [];
+    if (p.metric) {
+      const cur = p.metric.type === 'recall' ? pct(p.metric.current) : (p.metric.current ?? '—');
+      const tgt = p.metric.type === 'recall' ? pct(p.metric.target) : p.metric.target;
+      facts.push(`${p.metric.label}: ${cur} / ${tgt} ${p.metric.type === 'recall' ? '' : p.metric.unit}`);
+    }
+    if (p.intel) {
+      facts.push(`Intel: ${p.intel.concepts} concept(s), ${p.intel.blocks ?? 0} note(s), recall ${pct(p.intel.recall)}, ${p.intel.cards_due} card(s) due`);
+    }
+    if (p.projects) facts.push(`Focus: ${p.focus_hours_7d ?? 0} h this week, ${p.focus_hours_30d ?? 0} h in 30 days (${p.projects.join(', ')})`);
+    if (p.applications && p.applications.length) {
+      facts.push('Applications: ' + p.applications.map(a => `${a.company} (${a.status}${a.deadline ? `, ${a.deadline}` : ''})`).join(', '));
+    }
+    return facts;
+  }
+
+  function renderGoals() {
+    const box = modal.querySelector('[data-role="goals"]');
+    if (!profile.goals.length) {
+      box.replaceChildren(node('p', 'agent-settings__hint', 'No goals yet. Add them here or let the agent interview you.'));
+      return;
+    }
+    box.replaceChildren(...profile.goals.map(g => {
+      const card = node('div', `agent-goal${g.status !== 'active' ? ' is-inactive' : ''}`);
+      const head = node('div', 'agent-goal__head');
+      head.append(node('span', 'agent-goal__title', g.title), node('span', 'home-agent__time', goalMeta(g)));
+      card.append(head);
+      const p = g.progress;
+      if (p) {
+        const ratio = p.metric ? p.metric.progress : (p.intel ? p.intel.recall : null);
+        if (ratio != null) {
+          const bar = node('div', 'agent-goal__bar');
+          const fill = node('div', 'agent-goal__fill');
+          fill.style.width = `${Math.round(ratio * 100)}%`;
+          bar.append(fill);
+          bar.title = p.metric ? 'Metric progress' : 'Recall of linked concepts';
+          card.append(bar);
+        }
+        goalFacts(p).forEach(f => card.append(node('div', 'agent-goal__fact', f)));
+        (p.risks || []).forEach(r => card.append(node('div', 'agent-goal__risk', `⚠ ${r}`)));
+      }
+      if (g.description) card.append(node('div', 'agent-goal__fact', g.description));
+      const actions = node('div', 'agent-goal__actions');
+      const act = (label, title, fn) => { const b = button(label, title, fn); actions.append(b); };
+      act('Edit', 'Edit this goal', async () => editGoal(g));
+      if (g.status === 'active') {
+        act('✓ Done', 'Mark as achieved', async () => patchGoal(g.id, { status: 'done' }));
+        act('Archive', 'No longer pursuing it', async () => patchGoal(g.id, { status: 'archived' }));
+      } else {
+        act('Reactivate', 'Make it active again', async () => patchGoal(g.id, { status: 'active' }));
+        act('Delete', 'Delete permanently', async () => {
+          if (!confirm(`Delete «${g.title}»?`)) return;
+          try { fillProfile(await api.delete(`/agent/goals/${g.id}`)); } catch (err) { alert(err.message || 'Failed'); }
+        });
+      }
+      card.append(actions);
+      return card;
+    }));
+  }
+
+  async function patchGoal(id, body) {
+    try { fillProfile(await api.patch(`/agent/goals/${id}`, body)); }
+    catch (err) { alert(err.message || 'Failed'); }
+  }
+
+  function multiSelect(name, options, selected) {
+    const sel = document.createElement('select');
+    sel.multiple = true;
+    sel.name = name;
+    sel.size = Math.min(6, Math.max(2, options.length));
+    sel.className = 'agent-settings__select';
+    options.forEach(o => {
+      const opt = node('option', '', o.label);
+      opt.value = o.id;
+      opt.selected = selected.includes(o.id);
+      sel.append(opt);
+    });
+    return sel;
+  }
+
+  function field(label, input) {
+    const wrap = node('label', 'agent-goals__field');
+    wrap.append(node('span', '', label), input);
+    return wrap;
+  }
+
+  function editGoal(g) {
+    const form = modal.querySelector('[data-role="goal-form"]');
+    const o = profile.options;
+    const input = (name, type, value) => {
+      const el = document.createElement('input');
+      el.name = name; el.type = type; el.value = value ?? ''; el.className = 'agent-settings__select';
+      return el;
+    };
+    const select = (name, items, value) => {
+      const el = document.createElement('select');
+      el.name = name; el.className = 'agent-settings__select';
+      items.forEach(([v, l]) => { const opt = node('option', '', l); opt.value = v; opt.selected = String(v) === String(value ?? ''); el.append(opt); });
+      return el;
+    };
+    const title = input('title', 'text', g && g.title);
+    title.required = true; title.maxLength = 160;
+    const desc = document.createElement('textarea');
+    desc.name = 'description'; desc.rows = 2; desc.className = 'agent-settings__text'; desc.value = (g && g.description) || '';
+    const metric = (g && g.metric) || {};
+    form.replaceChildren(
+      node('h4', 'agent-settings__label', g ? `Edit «${g.title}»` : 'New goal'),
+      field('Title', title),
+      node('div', 'agent-goals__grid'),
+      field('Metric (optional)', select('metric_type', [['', 'None'], ...profile.metrics.map(m => [m.type, `${m.label} (${m.unit})`])], metric.type)),
+      field('Metric target', input('metric_target', 'number', metric.type === 'recall' && metric.target ? Math.round(metric.target * 100) : metric.target)),
+      field('Intel concepts', multiSelect('concept_ids', o.concepts, (g && g.concept_ids) || [])),
+      field('Projects', multiSelect('project_ids', o.projects, (g && g.project_ids) || [])),
+      field('Job applications', multiSelect('application_ids', o.applications, (g && g.application_ids) || [])),
+      field('Description / why it matters', desc),
+    );
+    form.querySelector('.agent-goals__grid').append(
+      field('Area', select('area', profile.areas.map(a => [a, a]), (g && g.area) || 'study')),
+      field('Priority', select('priority', [[1, '1 — high'], [2, '2 — medium'], [3, '3 — low']], (g && g.priority) || 2)),
+      field('Target date', input('target_date', 'date', g && g.target_date)));
+    const row = node('div', 'agent-settings__row');
+    const saveBtn = node('button', 'btn-primary', 'Save goal'); saveBtn.type = 'submit';
+    const cancel = node('button', 'btn-secondary', 'Cancel'); cancel.type = 'button';
+    const status = node('span', 'agent-settings__status');
+    cancel.addEventListener('click', () => { form.hidden = true; });
+    row.append(saveBtn, cancel, status);
+    form.append(row);
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(form);
+      const ids = (name) => [...form.querySelector(`[name="${name}"]`).selectedOptions].map(op => Number(op.value));
+      const body = {
+        title: fd.get('title'), description: fd.get('description'), area: fd.get('area'),
+        priority: Number(fd.get('priority')), target_date: fd.get('target_date') || null,
+        metric: fd.get('metric_type') ? { type: fd.get('metric_type'), target: Number(fd.get('metric_target')) } : null,
+        concept_ids: ids('concept_ids'), project_ids: ids('project_ids'), application_ids: ids('application_ids'),
+      };
+      try {
+        fillProfile(g ? await api.patch(`/agent/goals/${g.id}`, body) : await api.post('/agent/goals', body));
+        form.hidden = true;
+      } catch (err) {
+        status.textContent = err.message || 'Save failed';
+      }
+    };
+    form.hidden = false;
+    title.focus();
+  }
+
+  async function saveAbout() {
+    const status = modal.querySelector('[data-role="about-status"]');
+    try {
+      fillProfile(await api.put('/agent/profile', { about: modal.querySelector('#agentAbout').value }));
+      status.textContent = 'Saved';
+    } catch (err) {
+      status.textContent = err.message || 'Save failed';
+    }
+  }
+
+  function fillProfile(p) {
+    profile = p;
+    modal.querySelector('#agentAbout').value = p.about;
+    modal.querySelector('[data-role="interview"]').hidden = !p.interview_needed;
+    const w = p.weekly_review;
+    modal.querySelector('[data-role="weekly"]').textContent =
+      `Weekly review: ${WEEKDAYS[w.weekday]}s from ${w.hour}:00` +
+      (p.last_weekly_review ? ` · last ${timeAgo(p.last_weekly_review.created_at)}` : '');
+    renderGoals();
+  }
+
+  async function loadProfile() {
+    try { fillProfile(await api.get('/agent/profile')); }
+    catch (err) { modal.querySelector('[data-role="goals"]').replaceChildren(node('p', 'agent-settings__hint', err.message || 'Could not load goals')); }
+  }
+
   async function loadSessions() {
     const box = modal.querySelector('[data-role="sessions"]');
     try {
@@ -191,8 +410,9 @@
     } catch (err) {
       setStatus(err.message || 'Could not load settings');
     }
+    modal.querySelector('[data-role="goal-form"]').hidden = true;
+    loadProfile();
     loadSessions();
-    modal.querySelector('#agentGuidelines').focus();
   }
 
   // ---------------------------------------------------------------
@@ -204,7 +424,7 @@
   let review = null;
 
   function lineDiff(a, b) {
-    const x = a.split('\n'), y = b.split('\n');
+    const x = a ? a.split('\n') : [], y = b ? b.split('\n') : [];
     const n = x.length, m = y.length;
     if (n * m > 400000) {
       return [...x.map(t => ['-', t]), ...y.map(t => ['+', t])];
@@ -256,7 +476,7 @@
       <div class="rel-modal healthcare-modal healthcare-modal--large agent-settings__modal" role="dialog"
            aria-modal="true" aria-labelledby="agentProposalsTitle">
         <div class="rel-header">
-          <span class="rel-title" id="agentProposalsTitle">Proposed changes to your notes</span>
+          <span class="rel-title" id="agentProposalsTitle">Proposed changes</span>
           <button class="rel-close" type="button" aria-label="Close">&#x2715;</button>
         </div>
         <div class="healthcare-modal-body agent-settings__body" data-role="list"></div>
@@ -285,15 +505,16 @@
     list.replaceChildren(...items.map(p => {
       const card = node('div', 'agent-proposal');
       const head = node('div', 'agent-proposal__head');
-      const title = node('span', 'agent-proposal__title', p.title ? `«${p.title}»` : (p.kind === 'concept_move' ? 'Concept tree' : 'Note'));
+      const label = p.kind === 'block_edit' || p.kind === 'concept_move' ? (p.title ? `«${p.title}»` : 'Note') : p.title;
+      const title = node('span', 'agent-proposal__title', label);
       if (p.concept_id) {
         title.classList.add('is-link');
         title.addEventListener('click', () => { closeReview(); openConcept(p.concept_id); });
       }
       head.append(title, node('span', 'home-agent__time', `${p.tool} · ${timeAgo(p.created_at)}`));
       card.append(head, node('div', 'agent-proposal__summary', p.summary));
-      if (p.kind === 'block_edit') card.append(renderDiff(p.before, p.after));
-      else card.append(node('div', 'agent-proposal__summary', `New parent: ${p.new_parent || '(top level)'}`));
+      if (p.kind === 'concept_move') card.append(node('div', 'agent-proposal__summary', `New parent: ${p.new_parent || '(top level)'}`));
+      else card.append(renderDiff(p.before, p.after));
       const actions = node('div', 'agent-proposal__actions');
       const act = (verb) => async () => {
         try {
@@ -304,7 +525,7 @@
         await loadProposals();
         render();
       };
-      const accept = button('Accept', 'Apply this change to the note', act('accept'));
+      const accept = button('Accept', 'Apply this change', act('accept'));
       accept.className = 'btn-primary';
       const reject = button('Reject', 'Discard it (rejecting often teaches the agent to stop)', act('reject'));
       reject.className = 'btn-secondary';
@@ -379,7 +600,9 @@
   function appendMessages(msgs) {
     const log = chat.querySelector('[data-role="log"]');
     msgs.forEach(m => {
-      const row = node('div', `agent-chat__msg agent-chat__msg--${m.role}`, m.text);
+      const weekly = m.kind === 'weekly_review';
+      const row = node('div', `agent-chat__msg agent-chat__msg--${m.role}${weekly ? ' is-weekly' : ''}`,
+        weekly ? `📅 Weekly review\n\n${m.text}` : m.text);
       if (m.created_at) row.title = new Date(m.created_at).toLocaleString();
       log.appendChild(row);
       if (m.id) chatLastId = Math.max(chatLastId, m.id);
@@ -402,7 +625,7 @@
     if (!chatPoll) chatPoll = setInterval(pollChat, 2500);
   }
 
-  async function openChat() {
+  async function openChat(prefill) {
     if (!chat) buildChat();
     chat.style.display = 'flex';
     document.body.style.overflow = 'hidden';
@@ -422,7 +645,12 @@
     } else {
       await pollChat();
     }
-    chat.querySelector('textarea').focus();
+    const input = chat.querySelector('textarea');
+    if (typeof prefill === 'string' && prefill) {
+      input.value = prefill;
+      chat.querySelector('form').requestSubmit();
+    }
+    input.focus();
   }
 
   async function render() {
@@ -440,7 +668,7 @@
     if (b.pending_proposals) {
       const row = node('div', 'home-agent__item home-agent__item--proposal');
       const text = node('span', 'home-agent__text is-link',
-        `${b.pending_proposals} proposed change(s) to your notes — review`);
+        `${b.pending_proposals} proposed change(s) — review`);
       text.addEventListener('click', openProposals);
       row.append(node('span', 'home-agent__icon', '📝'), text);
       items.push(row);
@@ -489,9 +717,9 @@
 
     if (!items.length) items.push(node('div', 'home-info-item', 'Nothing to report — Intel looks healthy.'));
     const statusRow = node('div', 'home-agent__status', status(b));
-    const talk = button('💬', 'Talk to the agent', openChat);
+    const talk = button('💬', 'Talk to the agent', () => openChat());
     talk.classList.add('home-agent__gear');
-    const gear = button('⚙', 'Agent guidelines and allowed actions', openSettings);
+    const gear = button('⚙', 'About you, goals, guidelines and allowed actions', openSettings);
     statusRow.append(talk, gear);
     const head = [statusRow];
     const s = b.last_session;
@@ -503,9 +731,10 @@
       head.push(row);
     }
     if (b.last_message) {
-      const msg = node('div', 'home-agent__message is-link', `💬 ${b.last_message.text}`);
+      const msg = node('div', 'home-agent__message is-link',
+        `${b.last_message.kind === 'weekly_review' ? '📅' : '💬'} ${b.last_message.text}`);
       msg.title = `${timeAgo(b.last_message.created_at)} — open the conversation`;
-      msg.addEventListener('click', openChat);
+      msg.addEventListener('click', () => openChat());
       head.push(msg);
     }
     root.replaceChildren(...head, ...items);

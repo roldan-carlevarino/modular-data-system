@@ -201,6 +201,11 @@
             <h3>Welfare Index</h3>
             <span class="health-index-current" id="homeHealthIndexCurrent">--</span>
           </div>
+          <button type="button" class="home-memory" id="homeMemoryWidget" title="Open spaced-repetition review">
+            <span class="home-memory__label">Memory</span>
+            <span class="home-memory__count" id="homeMemoryCount">--</span>
+            <span class="home-memory__cta" aria-hidden="true">Review →</span>
+          </button>
           <div class="health-index-chart" id="homeHealthIndexChart">
             <svg class="health-line-chart" viewBox="0 0 400 200" preserveAspectRatio="none">
               <defs>
@@ -404,7 +409,6 @@
                 <button id="ingestBtn" class="kb-btn kb-btn--ingest" title="Ingest document and get suggestions">Ingest</button>
                 <button id="modifyConceptBtn" class="kb-btn kb-btn--modify" title="Show block management options (delete, type labels)">Manage</button>
                 <button id="modifyBlockBtn" class="kb-btn kb-btn--relations" title="Modify block relations">Relations</button>
-                <button id="intelReviewBtn" class="kb-btn kb-btn--review" title="Spaced-repetition review (R)">Review <span class="ir-btn-badge" hidden></span></button>
               </div>
             </div>
 
@@ -498,6 +502,11 @@
                 <span class="healthcare-btn-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5a4 4 0 0 0-4 4v.5a3 3 0 0 0-2 5.6V16a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-1.4a3 3 0 0 0-2-5.6v-.5a4 4 0 0 0-4-4z"/><path d="M12 9v10"/></svg></span>
                 <span class="healthcare-btn-label">Mental</span>
                 <span class="healthcare-btn-value" id="mentalBtnValue">--</span>
+              </button>
+              <button class="healthcare-btn" id="memoryBtn" type="button" title="Spaced-repetition review of your Intel cards">
+                <span class="healthcare-btn-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="13" height="15" rx="2"/><path d="M8 3h10a2 2 0 0 1 2 2v12"/><path d="M8 12h5M8 16h3"/></svg></span>
+                <span class="healthcare-btn-label">Memory</span>
+                <span class="healthcare-btn-value" id="memoryBtnValue">--</span>
               </button>
             </div>
           </div>

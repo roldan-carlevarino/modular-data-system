@@ -7,6 +7,10 @@ algorithm used by Anki). Code: `backend/app/api/intel_cards.py` (parsing),
 `clients/dashboard-web/intel/intel-review.js` (UI) and `process_cards` in
 `agents/knowledge-worker/worker.py` (LLM suggestions).
 
+The review opens from **Healthcare › Memory** and from the **Memory** row in the Home welfare
+card (both show how many cards are due). Inside Intel only the card syntax and the concept-tree
+mastery dots remain. The review counts towards the Welfare Index (see below).
+
 ## Where cards come from
 
 | Source | How | Status on creation |
@@ -50,7 +54,8 @@ syntax is removed the card becomes `orphaned` (history kept) and comes back if t
 ## Scheduling rules
 
 - Ratings: 1 Again · 2 Hard · 3 Good · 4 Easy (keys `1`–`4`, `Space` reveals, `S` suspends,
-  `E` opens the block, `R` opens the review from the Intel tab).
+  `E` opens the block in Intel). The Scope selector picks everything, a project or a concept
+  (with its children); with a concept selected you can enroll its blocks or generate cards.
 - The day starts at 04:00 Europe/Amsterdam; new cards per day, max reviews per session and target
   retention are set in **Stats › Settings** (`knowledge_review_settings`).
 - New cards of a block wait until the cards of its prerequisite block (`depends_on_block_id`,
@@ -79,6 +84,13 @@ syntax is removed the card becomes `orphaned` (history kept) and comes back if t
 | POST | `/cards/generate` | Queue LLM generation for `{concept_id}` or `{block_ids}` |
 | GET | `/cards/jobs` | Queue status, `worker_online`, `openai_fallback` (also resumes the OpenAI fallback) |
 | POST | `/review/worker/claim`, `/review/worker/jobs/{id}/result\|fail\|release` | Used by the knowledge worker |
+
+## Welfare Index
+
+`memory` is a Welfare Index component (weight 10 %, taken from `mental`, now 15 %): the share of
+cards that were due on a day and got reviewed that day. Due-ness is rebuilt from
+`knowledge_review_log` (last review before the day + its scheduled interval), so the 30-day chart
+uses the same rule for past days. A day with nothing due scores 100.
 
 Every review is appended to `knowledge_review_log`, which is enough to re-optimise the FSRS
 parameters on your own history later (`fsrs` ships an optimizer).

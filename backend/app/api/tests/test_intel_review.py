@@ -213,6 +213,44 @@ class ReviewApiIntegrationTests(unittest.TestCase):
         self.ok(c.delete(f"/knowledge/concepts/{root}"))
         self.assertEqual(self.ok(c.get("/knowledge/cards")), [])
 
+    def test_welfare_memory_score(self):
+        import psycopg2
+        from datetime import date, timedelta
+        from routers import welfare
+        from routers.tz import local_today
+
+        db = psycopg2.connect()
+        cur = db.cursor()
+        cur.execute("INSERT INTO knowledge_concepts (name) VALUES ('Mem') RETURNING id")
+        cid = cur.fetchone()[0]
+        cur.execute("INSERT INTO knowledge_blocks (concept_id, block_type, content) VALUES (%s, 'x', 'y') RETURNING id", (cid,))
+        bid = cur.fetchone()[0]
+        cards = []
+        for key in ("m1", "m2", "m3"):
+            cur.execute("INSERT INTO knowledge_card (block_id, card_key, kind, source) VALUES (%s, %s, 'qa', 'parsed') RETURNING id",
+                        (bid, key))
+            cards.append(cur.fetchone()[0])
+        today = local_today()
+        noon = lambda d: f"{d.isoformat()} 12:00 Europe/Amsterdam"
+        log = "INSERT INTO knowledge_review_log (card_id, rating, reviewed_at, scheduled_days) VALUES (%s, 3, %s::timestamptz, %s)"
+        cur.execute(log, (cards[0], noon(today - timedelta(days=3)), 2))   # due yesterday, never reviewed again
+        cur.execute(log, (cards[1], noon(today - timedelta(days=3)), 3))   # due today
+        cur.execute(log, (cards[1], noon(today), 5))                       # ...and reviewed today
+        cur.execute(log, (cards[2], noon(today - timedelta(days=3)), 30))  # not due yet
+        db.commit()
+
+        score = lambda d: welfare._calc_memory_score(cur, d)
+        self.assertEqual(score(today - timedelta(days=1))["details"], {"due": 1, "reviewed": 0})
+        self.assertEqual(score(today - timedelta(days=1))["score"], 0)
+        self.assertEqual(score(today)["details"], {"due": 2, "reviewed": 1})
+        self.assertEqual(score(today)["score"], 50)
+        self.assertEqual(score(today - timedelta(days=10))["score"], 100)  # nothing due
+        self.assertAlmostEqual(sum(welfare.WEIGHTS.values()), 1.0)
+        cur.execute("DELETE FROM knowledge_blocks WHERE id = %s", (bid,))
+        cur.execute("DELETE FROM knowledge_concepts WHERE id = %s", (cid,))
+        db.commit()
+        db.close()
+
     @patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"})
     def test_openai_fallback_when_local_worker_offline(self):
         import psycopg2

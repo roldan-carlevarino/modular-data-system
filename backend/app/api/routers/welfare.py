@@ -15,8 +15,9 @@ WEIGHTS = {
     "water": 0.10,
     "exercise": 0.25,
     "nutrition": 0.20,
-    "mental": 0.25,
+    "mental": 0.15,
     "study": 0.20,
+    "memory": 0.10,
 }
 
 GOALS = {
@@ -186,6 +187,51 @@ def _calc_study_score(cur, target_date: date) -> dict:
     }
 
 
+def _calc_memory_score(cur, target_date: date) -> dict:
+    """Memory score: share of Intel review cards due that day that were reviewed.
+
+    Due-ness is rebuilt from knowledge_review_log (last review before the day +
+    its scheduled interval), so past days in the chart are computed the same way.
+    No cards due counts as 100.
+    """
+    cur.execute("SAVEPOINT memory_sp")
+    try:
+        cur.execute("""
+            WITH bounds AS (
+                SELECT (%(d)s::date)::timestamp AT TIME ZONE %(tz)s AS ds,
+                       (%(d)s::date + 1)::timestamp AT TIME ZONE %(tz)s AS de
+            ),
+            last AS (
+                SELECT DISTINCT ON (l.card_id)
+                       l.card_id, l.reviewed_at + l.scheduled_days * INTERVAL '1 day' AS due_at
+                FROM knowledge_review_log l, bounds b
+                WHERE l.reviewed_at < b.ds
+                ORDER BY l.card_id, l.reviewed_at DESC
+            )
+            SELECT COUNT(*),
+                   COUNT(*) FILTER (WHERE EXISTS (
+                       SELECT 1 FROM knowledge_review_log r
+                       WHERE r.card_id = last.card_id AND r.reviewed_at >= b.ds AND r.reviewed_at < b.de))
+            FROM last
+            JOIN knowledge_card k ON k.id = last.card_id AND k.status = 'active'
+            CROSS JOIN bounds b
+            WHERE last.due_at < b.de
+        """, {"d": target_date, "tz": LOCAL_TZ_NAME})
+        due, done = cur.fetchone()
+        cur.execute("RELEASE SAVEPOINT memory_sp")
+    except psycopg2.Error:
+        # Review tables not migrated yet: stay neutral instead of breaking the index.
+        cur.execute("ROLLBACK TO SAVEPOINT memory_sp")
+        due, done = 0, 0
+
+    score = 100 if not due else _clamp(done / due * 100)
+    return {
+        "score": round(score),
+        "raw": f"{done}/{due}",
+        "details": {"due": due, "reviewed": done},
+    }
+
+
 def _calc_daily_index(cur, target_date: date) -> dict:
     """Calculate the full welfare index for a given date"""
     water = _calc_water_score(cur, target_date)
@@ -193,6 +239,7 @@ def _calc_daily_index(cur, target_date: date) -> dict:
     nutrition = _calc_nutrition_score(cur, target_date)
     mental = _calc_mental_score(cur, target_date)
     study = _calc_study_score(cur, target_date)
+    memory = _calc_memory_score(cur, target_date)
     
     # Weighted sum
     total = (
@@ -200,7 +247,8 @@ def _calc_daily_index(cur, target_date: date) -> dict:
         exercise["score"] * WEIGHTS["exercise"] +
         nutrition["score"] * WEIGHTS["nutrition"] +
         mental["score"] * WEIGHTS["mental"] +
-        study["score"] * WEIGHTS["study"]
+        study["score"] * WEIGHTS["study"] +
+        memory["score"] * WEIGHTS["memory"]
     )
     
     return {
@@ -212,6 +260,7 @@ def _calc_daily_index(cur, target_date: date) -> dict:
             "nutrition": {**nutrition, "weight": WEIGHTS["nutrition"]},
             "mental": {**mental, "weight": WEIGHTS["mental"]},
             "study": {**study, "weight": WEIGHTS["study"]},
+            "memory": {**memory, "weight": WEIGHTS["memory"]},
         }
     }
 

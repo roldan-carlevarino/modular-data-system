@@ -55,19 +55,6 @@
 .block-content .intel-qa__a { border-top: 1px dashed #e6e4dc; }
 .block-content .intel-qa__a::before { content: 'Answer'; }
 
-.knowledge-block .block-cards-btn {
-  font-family: 'Inter Tight', sans-serif;
-  font-size: 0.68rem;
-  padding: 0.18rem 0.5rem;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  border: 1px solid #d8d6ce;
-  color: #6b6b63;
-  cursor: pointer;
-  transition: background 0.12s;
-}
-.knowledge-block .block-cards-btn:hover { background: #ece9e1; color: #1c1c1a; }
-
 .knowledge-block.ir-flash {
   animation: ir-flash 1.6s ease-out;
 }
@@ -76,33 +63,7 @@
   100% { background: transparent; }
 }
 
-/* ---- Sidebar button + mastery dots --------------------------------- */
-.kb-btn--review {
-  background: var(--bg-secondary);
-  color: var(--text-primary);
-  border-color: var(--border-color);
-  box-shadow: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.3rem;
-}
-.kb-btn--review:hover {
-  background: var(--bg-tertiary);
-  border-color: var(--text-tertiary);
-}
-.ir-btn-badge {
-  min-width: 1.2em;
-  padding: 0 0.3em;
-  border-radius: 999px;
-  background: var(--accent-primary);
-  color: #fff;
-  font-size: 0.65rem;
-  font-weight: 700;
-  line-height: 1.5;
-  text-align: center;
-}
-.ir-btn-badge[hidden] { display: none; }
-
+/* ---- Concept-tree mastery dots ------------------------------------- */
 .ir-dot {
   width: 7px;
   height: 7px;
@@ -115,6 +76,31 @@
 .ir-dot--warn { background: var(--color-warning); }
 .ir-dot--bad  { background: var(--color-error); }
 .ir-dot--new  { background: transparent; border: 1.5px solid var(--text-tertiary); width: 6px; height: 6px; }
+
+/* ---- Home welfare card entry point -------------------------------- */
+.home-memory {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  width: 100%;
+  margin: 0 0 var(--spacing-sm, 0.5rem);
+  padding: 0.4rem 0.7rem;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 0.82rem;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+.home-memory:hover { border-color: var(--text-tertiary); background: var(--bg-hover); }
+.home-memory__label { font-weight: 600; color: var(--text-primary); }
+.home-memory__count { flex: 1; }
+.home-memory__cta { color: var(--text-tertiary); }
+.home-memory.has-due { border-color: var(--accent-primary); }
+.home-memory.has-due .home-memory__cta { color: var(--accent-primary); font-weight: 600; }
 
 /* ---- Overlay shell -------------------------------------------------- */
 body.ir-open { overflow: hidden; }
@@ -379,8 +365,6 @@ kbd {
 :root[data-theme^='dark'] .block-content .intel-qa { background: #2a2a27; border-color: #3a3a35; border-left-color: var(--accent-primary); }
 :root[data-theme^='dark'] .block-content .intel-qa__a { border-top-color: #3a3a35; }
 :root[data-theme^='dark'] .ir-paper { background: #232321; border-color: #34342f; }
-:root[data-theme^='dark'] .knowledge-block .block-cards-btn { border-color: #3a3a35; color: #a8a89f; }
-:root[data-theme^='dark'] .knowledge-block .block-cards-btn:hover { background: #2e2e2b; color: #ececea; }
 
 @media (max-width: 640px) {
   .ir-header { flex-wrap: wrap; }

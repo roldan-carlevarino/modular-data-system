@@ -52,7 +52,7 @@ modular-data-system/
 | **Menu** | Meal planning |
 | **Media** | Media management |
 | **Plaza** | Social/community features (Pando pet) |
-| **Welfare** | Wellness index and mental health log |
+| **Welfare** | Wellness index (water, exercise, nutrition, mental, study, Intel review memory) and mental health log |
 | **Calendar Template** | Weekly recurring calendar template |
 | **Math Trainer** | Mental arithmetic practice and analytics |
 | **Library** | Papers, books, competitions and websites (mini-Zotero) |

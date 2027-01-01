@@ -1616,7 +1616,6 @@ async function renderKnowledge(blocks) {
       if (isModifyingContents) {
         headerHtml += ` <button class="edit-btn" data-block-id="${block.id}">Edit</button>`;
         headerHtml += ` <button class="delete-btn" data-block-id="${block.id}">Delete</button>`;
-        headerHtml += ` <button class="block-cards-btn" data-block-id="${block.id}" title="Review cards for this block">Cards</button>`;
       }
       header.innerHTML = headerHtml;
 

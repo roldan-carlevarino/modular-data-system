@@ -4,6 +4,8 @@
 // Card syntax inside a block (mirrors backend/app/api/intel_cards.py):
 //   {{c1::hidden text}}  {{c2::hidden::hint}}      cloze deletions
 //   :::card {#optional-id}\nQuestion\n---\nAnswer\n:::   Q/A card
+// The review itself opens from Healthcare (Memory) and the Home welfare card;
+// inside Intel only the card syntax and the mastery dots remain.
 // Whole blocks can also be enrolled, and the local knowledge worker (or
 // OpenAI while it is offline) can suggest Q/A cards that wait in the inbox.
 // ============================================================
@@ -184,24 +186,50 @@
     return parts.join(' › ');
   }
 
+  // Scope is 'all', 'p:<project id>' or 'c:<concept id>' (concept + children).
   function currentScope() {
-    const ks = typeof knowledgeState !== 'undefined' ? knowledgeState : {};
-    const params = {};
-    if (state.scope === 'concept' && ks.concept_id) params.concept_id = ks.concept_id;
-    if (state.scope === 'project' && ks.project_id) params.project_id = ks.project_id;
-    return params;
+    const [kind, id] = String(state.scope || 'all').split(':');
+    if (kind === 'c') return { concept_id: Number(id) };
+    if (kind === 'p') return { project_id: Number(id) };
+    return {};
+  }
+
+  function scopeConceptId() {
+    const [kind, id] = String(state.scope || 'all').split(':');
+    return kind === 'c' ? Number(id) : null;
+  }
+
+  async function loadLists() {
+    if (!state.lists) {
+      const [concepts, projects] = await Promise.all([
+        api.get('/knowledge/concepts').catch(() => []),
+        api.get('/knowledge/projects').catch(() => []),
+      ]);
+      state.lists = { concepts: Array.isArray(concepts) ? concepts : [], projects: Array.isArray(projects) ? projects : [] };
+    }
+    return state.lists;
   }
 
   function conceptName(id) {
-    const list = typeof cachedConcepts !== 'undefined' && Array.isArray(cachedConcepts) ? cachedConcepts : [];
-    const c = list.find(x => String(x.id) === String(id));
+    const c = state.lists && state.lists.concepts.find(x => String(x.id) === String(id));
     return c ? c.name : null;
   }
 
-  function projectName(id) {
-    const sel = document.getElementById('projectSelect');
-    const opt = sel && [...sel.options].find(o => o.value === String(id));
-    return opt ? opt.textContent : `#${id}`;
+  // Concepts in tree order, indented by depth.
+  function conceptOptions(concepts) {
+    const byParent = new Map();
+    concepts.forEach(c => {
+      const k = c.parent_concept_id ?? 'root';
+      if (!byParent.has(k)) byParent.set(k, []);
+      byParent.get(k).push(c);
+    });
+    const out = [];
+    const walk = (key, depth) => (byParent.get(key) || []).forEach(c => {
+      out.push(el('option', { value: `c:${c.id}`, text: `${'\u00a0\u00a0'.repeat(depth)}${c.name}` }));
+      walk(c.id, depth + 1);
+    });
+    walk('root', 0);
+    return out;
   }
 
   // ---------------------------------------------------------------
@@ -244,8 +272,8 @@
   function open(view = 'home', opts = {}) {
     if (!overlay) buildOverlay();
     state.lastFocus = document.activeElement;
-    const ks = typeof knowledgeState !== 'undefined' ? knowledgeState : {};
-    state.scope = opts.scope || (ks.concept_id ? 'concept' : ks.project_id ? 'project' : 'all');
+    state.lists = null; // concepts/projects may have changed since last time
+    if (opts.scope) state.scope = opts.scope;
     overlay.classList.add('is-open');
     document.body.classList.add('ir-open');
     show(view, opts);
@@ -270,7 +298,7 @@
     const b = body();
     b.innerHTML = '';
     b.dataset.view = view;
-    ({ home: renderHome, inbox: renderInbox, stats: renderStats, session: renderSession, block: renderBlockCards }[view])(b, opts);
+    ({ home: renderHome, inbox: renderInbox, stats: renderStats, session: renderSession }[view])(b, opts);
     refreshInboxCount();
   }
 
@@ -278,14 +306,17 @@
   // Home: scope + counts + concept tools
   // ---------------------------------------------------------------
   async function renderHome(b) {
-    const ks = typeof knowledgeState !== 'undefined' ? knowledgeState : {};
+    const lists = await loadLists();
+    if (state.view !== 'home') return;
     const scopeSel = el('select', { class: 'ir-select', 'aria-label': 'Review scope', onchange: (e) => { state.scope = e.target.value; show('home'); } }, [
       el('option', { value: 'all', text: 'Everything' }),
-      ks.project_id ? el('option', { value: 'project', text: `Project: ${projectName(ks.project_id)}` }) : null,
-      ks.concept_id ? el('option', { value: 'concept', text: `Concept: ${conceptName(ks.concept_id) || '#' + ks.concept_id} (+ children)` }) : null,
+      lists.projects.length ? el('optgroup', { label: 'Projects' },
+        lists.projects.map(p => el('option', { value: `p:${p.id}`, text: p.name }))) : null,
+      lists.concepts.length ? el('optgroup', { label: 'Concepts (+ children)' }, conceptOptions(lists.concepts)) : null,
     ]);
     if (![...scopeSel.options].some(o => o.value === state.scope)) state.scope = 'all';
     scopeSel.value = state.scope;
+    const conceptId = scopeConceptId();
 
     const counts = el('div', { class: 'ir-counts' }, [el('div', { class: 'ir-muted', text: 'Loading…' })]);
     const startBtn = el('button', { class: 'ir-btn ir-btn--primary', type: 'button', disabled: true, text: 'Start review', onclick: startSession });
@@ -294,7 +325,7 @@
       el('div', { class: 'ir-row' }, [el('label', { class: 'ir-label', text: 'Scope' }), scopeSel]),
       counts,
       el('div', { class: 'ir-row ir-row--actions' }, [startBtn]),
-      ks.concept_id ? conceptTools(ks.concept_id) : el('p', { class: 'ir-muted ir-small', text: 'Select a concept in the sidebar to enroll its blocks or generate cards with the LLM.' }),
+      conceptId ? conceptTools(conceptId) : el('p', { class: 'ir-muted ir-small', text: 'Pick a concept in Scope to enroll its blocks or generate cards with the LLM.' }),
       syntaxHelp(),
     ]));
 
@@ -546,6 +577,11 @@
 
   function goToBlock(card) {
     close();
+    const intelTab = document.getElementById('tab4');
+    if (intelTab && !intelTab.checked) {
+      intelTab.checked = true;
+      intelTab.dispatchEvent(new Event('change', { bubbles: true }));
+    }
     const id = String(card.concept_id);
     const item = document.querySelector(`.concept-item[data-concept-id="${CSS.escape(id)}"]`);
     const nameEl = item && item.querySelector(':scope > .concept-name');
@@ -764,77 +800,16 @@
   }
 
   // ---------------------------------------------------------------
-  // Per-block card manager (opened from the block header in Manage mode)
+  // Entry points outside Intel (Healthcare button, Home welfare card)
+  // + concept-tree mastery dots inside Intel
   // ---------------------------------------------------------------
-  async function renderBlockCards(b, { blockId, title } = {}) {
-    overlay.querySelector('#irTitle').textContent = 'Review';
-    const list = el('div', { class: 'ir-list' }, [el('p', { class: 'ir-muted', text: 'Loading…' })]);
-    const status = el('p', { class: 'ir-muted ir-small', 'aria-live': 'polite' });
-    const reload = () => show('block', { blockId, title });
-    b.append(
-      el('div', { class: 'ir-section-head' }, [el('h3', { text: `Cards · ${title || 'block #' + blockId}` })]),
-      el('div', { class: 'ir-row ir-row--wrap' }, [
-        el('button', { class: 'ir-btn', type: 'button', text: 'Enroll whole block', onclick: async () => {
-          try { await api.post('/knowledge/review/enroll', { block_ids: [blockId] }); reload(); } catch (err) { status.textContent = errMsg(err); }
-        } }),
-        el('button', { class: 'ir-btn ir-btn--ai', type: 'button', text: '✨ Generate with LLM', onclick: async () => {
-          try {
-            const r = await api.post('/knowledge/cards/generate', { block_ids: [blockId] });
-            status.textContent = queuedMessage(r);
-          } catch (err) { status.textContent = errMsg(err); }
-        } }),
-      ]),
-      status,
-      list,
-      syntaxHelp(),
-    );
-    try {
-      const cards = await api.get('/knowledge/cards', { query: { block_id: blockId } });
-      list.innerHTML = '';
-      if (!cards.length) list.appendChild(el('p', { class: 'ir-muted', text: 'No cards for this block yet.' }));
-      cards.forEach(c => list.appendChild(blockCardItem(c, reload)));
-    } catch (err) {
-      list.innerHTML = '';
-      list.appendChild(el('p', { class: 'ir-error', text: errMsg(err) }));
-    }
-  }
-
-  function blockCardItem(c, reload) {
-    const q = paper('ir-item__q');
-    renderRich(q.content, c.prompt_md);
-    const due = c.due && c.reps ? new Date(c.due).toLocaleDateString() : null;
-    const meta = c.status === 'active'
-      ? (c.reps ? `reviewed ${c.reps}× · due ${due}${c.lapses ? ` · ${c.lapses} lapses` : ''}` : 'new')
-      : c.status;
-    const patch = (body) => async () => {
-      try { await api.patch(`/knowledge/cards/${c.id}`, body); reload(); } catch (err) { toast(errMsg(err), 'error'); }
-    };
-    const actions = [];
-    if (c.status === 'active') actions.push(['Suspend', patch({ status: 'suspended' })]);
-    if (c.status === 'suspended' || c.status === 'leech' || c.status === 'pending') actions.push([c.status === 'pending' ? 'Approve' : 'Activate', patch({ status: 'active' })]);
-    if (c.source === 'llm') actions.push(['Delete', async () => {
-      try { await api.delete(`/knowledge/cards/${c.id}`); reload(); } catch (err) { toast(errMsg(err), 'error'); }
-    }]);
-    return el('div', { class: `ir-item ir-item--${c.status}` }, [
-      el('div', { class: 'ir-item__head' }, [
-        el('span', { class: `ir-badge ir-badge--${c.kind}`, text: `${c.kind} · ${c.card_key}` }),
-        el('span', { class: 'ir-muted ir-small', text: `${c.source} · ${meta}` }),
-      ]),
-      q.wrap,
-      actions.length ? el('div', { class: 'ir-item__actions' }, actions.map(([label, fn]) =>
-        el('button', { class: 'ir-btn ir-btn--sm', type: 'button', text: label, onclick: fn }))) : null,
-    ]);
-  }
-
-  // ---------------------------------------------------------------
-  // Sidebar button badge + concept-tree mastery dots
-  // ---------------------------------------------------------------
-  function updateBadge(n) {
-    const badge = document.querySelector('#intelReviewBtn .ir-btn-badge');
-    if (badge) {
-      badge.textContent = n ? String(n) : '';
-      badge.hidden = !n;
-    }
+  function updateBadge(due) {
+    const btnValue = document.getElementById('memoryBtnValue');
+    if (btnValue) btnValue.textContent = due ? `${due} due` : 'Up to date';
+    const home = document.getElementById('homeMemoryCount');
+    if (home) home.textContent = due ? `${due} card${due === 1 ? '' : 's'} due` : 'Reviews up to date';
+    const widget = document.getElementById('homeMemoryWidget');
+    if (widget) widget.classList.toggle('has-due', !!due);
   }
 
   let masteryReq = 0;
@@ -867,6 +842,7 @@
   function refreshAfterReviews() {
     decorateTree();
     refreshInboxCount();
+    if (window.healthIndex && typeof window.healthIndex.refresh === 'function') window.healthIndex.refresh();
   }
 
   // ---------------------------------------------------------------
@@ -886,28 +862,10 @@
 
   document.addEventListener('keydown', onKey);
   document.addEventListener('intel:concepts-rendered', decorateTree);
-  document.addEventListener('click', (e) => {
-    const btn = e.target.closest && e.target.closest('.block-cards-btn');
-    if (!btn) return;
-    e.preventDefault();
-    const blockEl = btn.closest('.knowledge-block');
-    const title = blockEl && blockEl.querySelector('.block-title');
-    open('block', { blockId: Number(btn.dataset.blockId), title: title ? title.textContent : '' });
-  });
-
   document.addEventListener('DOMContentLoaded', () => {
-    const btn = document.getElementById('intelReviewBtn');
-    if (btn) btn.addEventListener('click', () => open('home'));
-    // Keyboard shortcut: R opens the review when the Intel tab is active.
-    document.addEventListener('keydown', (e) => {
-      if (e.key !== 'r' && e.key !== 'R') return;
-      if (e.metaKey || e.ctrlKey || e.altKey || (overlay && overlay.classList.contains('is-open'))) return;
-      const tab = document.getElementById('tab4');
-      if (!tab || !tab.checked) return;
-      const t = e.target;
-      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
-      e.preventDefault();
-      open('home');
+    ['memoryBtn', 'homeMemoryWidget'].forEach(id => {
+      const btn = document.getElementById(id);
+      if (btn) btn.addEventListener('click', () => open('home'));
     });
     if (typeof isAuthenticated === 'function' && isAuthenticated() && !(typeof isDemoUser === 'function' && isDemoUser())) {
       refreshInboxCount();

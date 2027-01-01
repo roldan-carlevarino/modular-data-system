@@ -1,4 +1,4 @@
-"""Activity events the agent reacts to (see routers/agent_brain.py).
+"""Activity events the agent reacts to (see agent/brain/session.py).
 
 emit() is called from the routers when the owner does something (edits a block,
 reviews cards, finishes a pomodoro...). It never breaks the caller: it runs in a

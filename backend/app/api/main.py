@@ -8,6 +8,10 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+import logging
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(),
+                    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
 # Import all routers (AFTER load_dotenv so env vars are available)
 from routers.auth import router as auth_router, get_current_user
 from demo_guard import DemoRestrictionMiddleware
@@ -16,9 +20,7 @@ from routers.tasks import router as tasks_router
 from routers.pomodoro import router as pomodoro_router
 from routers.intel import router as intel_router
 from routers.intel_review import router as intel_review_router, migrate as intel_review_migrate, start_autogen_loop
-from routers.agent import router as agent_router, migrate as agent_migrate, start_agent_loop
-from routers.agent_brain import migrate as agent_brain_migrate
-from routers.agent_goals import router as agent_goals_router
+from agent import router as agent_router, migrate as agent_migrate, start_agent_loop
 from routers.logs import router as logs_router
 from routers.shopping import router as shopping_router
 from routers.plaza import router as plaza_router
@@ -348,7 +350,6 @@ except Exception as e:
 
 try:
     agent_migrate()
-    agent_brain_migrate()
 except Exception as e:
     print(f"[migration] agent warning: {e}")
 
@@ -397,7 +398,6 @@ app.include_router(pomodoro_router, dependencies=_auth)
 app.include_router(intel_router, dependencies=_auth)
 app.include_router(intel_review_router, dependencies=_auth)
 app.include_router(agent_router, dependencies=_auth)
-app.include_router(agent_goals_router, dependencies=_auth)
 app.include_router(logs_router, dependencies=_auth)
 app.include_router(shopping_router, dependencies=_auth)
 app.include_router(plaza_router, dependencies=_auth)

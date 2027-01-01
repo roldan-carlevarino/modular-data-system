@@ -2,26 +2,25 @@
 
 - agent_profile: free text "about me" (one row).
 - agent_goal: structured goals (area, priority, target date, optional metric) linked to Intel
-  concepts, projects and job applications. Their progress is measured from dashboard data.
-- The owner edits both from Home › Agent › ⚙. The agent only proposes changes (agent_proposal
-  kinds profile_update / goal_create / goal_update), applied when the owner accepts them.
+  concepts, projects and job applications; progress is measured from dashboard data.
+- The owner edits both from the Agent tab; the agent only proposes changes (agent_proposal kinds
+  profile_update / goal_create / goal_update), applied when the owner accepts them.
 - Weekly review: once a week the agent writes a per-goal review (agent_message kind
   'weekly_review'); a progress snapshot is stored so the next review can compare.
 """
 import json
-import os
 from datetime import date, datetime, timedelta, timezone
 
 import psycopg2
-from fastapi import APIRouter, Body, HTTPException
 
-from agent_events import emit as emit_agent_event
+from agent.config import MAX_ABOUT_CHARS, MAX_ACTIVE_GOALS, MAX_PENDING_PROPOSALS, WEEKLY_REVIEW_DAY, WEEKLY_REVIEW_HOUR
+from agent.errors import Conflict, Invalid, NotFound
 from routers.tz import local_now, local_today
-
-router = APIRouter(prefix="/agent", tags=["Agent"])
 
 AREAS = ("study", "career", "health", "project", "personal")
 STATUSES = ("active", "done", "archived")
+
+
 # metric type -> (label, unit, how it is measured)
 METRICS = {
     "recall": ("Average recall of the linked concepts", "%", "FSRS retrievability of their review cards"),
@@ -32,58 +31,13 @@ METRICS = {
     "applications_sent": ("Job applications sent since the goal was created", "applications", "careers tracker"),
     "weight_kg": ("Body weight", "kg", "latest weight log; progress towards the target from the first weight"),
 }
-MAX_ACTIVE_GOALS = 12
-MAX_ABOUT_CHARS = 4000
-WEEKLY_REVIEW_DAY = int(os.getenv("AGENT_WEEKLY_REVIEW_DAY", "6"))  # 0 = Monday ... 6 = Sunday
-WEEKLY_REVIEW_HOUR = int(os.getenv("AGENT_WEEKLY_REVIEW_HOUR", "19"))
 
-
-def migrate(cur):
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS agent_profile (
-            id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-            about TEXT NOT NULL DEFAULT '',
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )
-    """)
-    cur.execute("INSERT INTO agent_profile (id) VALUES (1) ON CONFLICT DO NOTHING")
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS agent_goal (
-            id SERIAL PRIMARY KEY,
-            title TEXT NOT NULL,
-            description TEXT NOT NULL DEFAULT '',
-            area TEXT NOT NULL DEFAULT 'personal',
-            priority INTEGER NOT NULL DEFAULT 2 CHECK (priority BETWEEN 1 AND 3),  -- 1 = highest
-            target_date DATE,
-            status TEXT NOT NULL DEFAULT 'active',
-            metric JSONB,                                      -- {"type": ..., "target": number}
-            concept_ids INTEGER[] NOT NULL DEFAULT '{}',
-            project_ids INTEGER[] NOT NULL DEFAULT '{}',
-            application_ids INTEGER[] NOT NULL DEFAULT '{}',
-            created_by TEXT NOT NULL DEFAULT 'owner',
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS agent_goal_snapshot (
-            id SERIAL PRIMARY KEY,
-            goal_id INTEGER NOT NULL REFERENCES agent_goal(id) ON DELETE CASCADE,
-            progress JSONB NOT NULL,
-            taken_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )
-    """)
-    cur.execute("CREATE INDEX IF NOT EXISTS agent_goal_snapshot_idx ON agent_goal_snapshot(goal_id, taken_at DESC)")
-    cur.execute("ALTER TABLE agent_message ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'chat'")
-
-
-# ---------- validation ----------
 
 GOAL_FIELDS = ("title", "description", "area", "priority", "target_date", "status", "metric",
                "concept_ids", "project_ids", "application_ids")
 
 
-def _ids(value, name):
+def clean_ids(value, name):
     if value is None:
         return []
     if not isinstance(value, list) or not all(isinstance(v, int) and not isinstance(v, bool) for v in value):
@@ -143,11 +97,11 @@ def clean_goal(payload, partial=False):
             out["metric"] = {"type": m["type"], "target": target}
     for key in ("concept_ids", "project_ids", "application_ids"):
         if key in payload:
-            out[key] = _ids(payload.get(key), key)
+            out[key] = clean_ids(payload.get(key), key)
     return out
 
 
-def _goal_row(cur, goal_id):
+def goal_row(cur, goal_id):
     cur.execute(f"SELECT id, {', '.join(GOAL_FIELDS)}, created_by, created_at, updated_at FROM agent_goal WHERE id = %s",
                 (goal_id,))
     return cur.fetchone()
@@ -156,7 +110,7 @@ def _goal_row(cur, goal_id):
 def insert_goal(cur, fields, created_by="owner"):
     cur.execute("SELECT COUNT(*) AS n FROM agent_goal WHERE status = 'active'")
     if cur.fetchone()["n"] >= MAX_ACTIVE_GOALS:
-        raise ValueError(f"at most {MAX_ACTIVE_GOALS} active goals; finish or archive one first")
+        raise Conflict(f"At most {MAX_ACTIVE_GOALS} active goals; finish or archive one first")
     cols = [k for k in GOAL_FIELDS if k in fields]
     vals = [json.dumps(fields[k]) if k == "metric" and fields[k] is not None else fields[k] for k in cols]
     cur.execute(f"""INSERT INTO agent_goal ({', '.join(cols)}, created_by)
@@ -171,12 +125,10 @@ def update_goal(cur, goal_id, fields):
     vals = [json.dumps(v) if k == "metric" and v is not None else v for k, v in fields.items()]
     cur.execute(f"UPDATE agent_goal SET {', '.join(sets)}, updated_at = NOW() WHERE id = %s", (*vals, goal_id))
     if not cur.rowcount:
-        raise ValueError("goal not found")
+        raise NotFound("Goal not found")
 
 
-# ---------- progress ----------
-
-def _safe(cur, sql, args=(), one=False):
+def safe_query(cur, sql, args=(), one=False):
     cur.execute("SAVEPOINT goal_read")
     try:
         cur.execute(sql, args)
@@ -188,20 +140,20 @@ def _safe(cur, sql, args=(), one=False):
         return None
 
 
-def _num(v):
+def to_num(v):
     return None if v is None else round(float(v), 2)
 
 
-def _concept_progress(cur, concept_ids):
+def concept_progress(cur, concept_ids):
     if not concept_ids:
         return None
     from routers import intel_review
-    ids = _safe(cur, """
+    ids = safe_query(cur, """
         WITH RECURSIVE d AS (SELECT id FROM knowledge_concepts WHERE id = ANY(%s)
             UNION SELECT k.id FROM knowledge_concepts k JOIN d ON k.parent_concept_id = d.id)
         SELECT id FROM d""", (list(concept_ids),)) or []
     ids = [r["id"] for r in ids]
-    cards = _safe(cur, """
+    cards = safe_query(cur, """
         SELECT k.id, k.state, k.step, k.stability, k.difficulty, k.due, k.last_review, k.reps
         FROM knowledge_card k JOIN knowledge_blocks b ON b.id = k.block_id
         WHERE b.concept_id = ANY(%s) AND k.status = 'active'""", (ids,)) or []
@@ -211,8 +163,8 @@ def _concept_progress(cur, concept_ids):
     if reviewed:
         sched = intel_review.make_scheduler(0.9, fuzz=False)
         recall = round(sum(intel_review.retrievability(sched, c, now) for c in reviewed) / len(reviewed), 2)
-    blocks = _safe(cur, "SELECT COUNT(*) AS n FROM knowledge_blocks WHERE concept_id = ANY(%s)", (ids,), one=True)
-    issues = _safe(cur, """SELECT COUNT(*) AS n FROM agent_finding
+    blocks = safe_query(cur, "SELECT COUNT(*) AS n FROM knowledge_blocks WHERE concept_id = ANY(%s)", (ids,), one=True)
+    issues = safe_query(cur, """SELECT COUNT(*) AS n FROM agent_finding
                            WHERE status IN ('open', 'queued', 'skipped')
                              AND ((subject_type = 'concept' AND subject_id = ANY(%s))
                                OR (subject_type = 'block' AND subject_id IN
@@ -224,51 +176,51 @@ def _concept_progress(cur, concept_ids):
             "recall": recall, "open_issues": issues["n"] if issues else None}
 
 
-def _focus_hours(cur, project_ids, days):
+def focus_hours(cur, project_ids, days):
     if not project_ids:
         return None
-    r = _safe(cur, """
+    r = safe_query(cur, """
         SELECT SUM(LEAST(EXTRACT(EPOCH FROM (COALESCE(finished, NOW()) - started)), 7200)) / 3600.0 AS h
         FROM pomodoro_focus_log
         WHERE ref_type <> 'manual' AND ref_id = ANY(%s) AND started > NOW() - make_interval(days => %s)""",
               (list(project_ids), days), one=True)
-    return _num(r["h"] or 0) if r else None
+    return to_num(r["h"] or 0) if r else None
 
 
-def _metric_current(cur, goal, concepts):
+def metric_current(cur, goal, concepts):
     m = goal["metric"]
     t, since7 = m["type"], local_today() - timedelta(days=7)
     if t == "recall":
         return concepts["recall"] if concepts else None
     if t == "focus_hours_per_week":
-        return _focus_hours(cur, goal["project_ids"], 7)
+        return focus_hours(cur, goal["project_ids"], 7)
     if t == "gym_sessions_per_week":
-        r = _safe(cur, "SELECT COUNT(*) AS n FROM gym_log_session WHERE date > %s", (since7,), one=True)
+        r = safe_query(cur, "SELECT COUNT(*) AS n FROM gym_log_session WHERE date > %s", (since7,), one=True)
         return r["n"] if r else None
     if t == "sleep_hours_avg":
-        r = _safe(cur, "SELECT AVG(sleep_hours) AS v FROM mental_log WHERE date > %s", (since7,), one=True)
-        return _num(r["v"]) if r else None
+        r = safe_query(cur, "SELECT AVG(sleep_hours) AS v FROM mental_log WHERE date > %s", (since7,), one=True)
+        return to_num(r["v"]) if r else None
     if t == "math_score_per_min":
-        r = _safe(cur, """SELECT AVG(score_per_min) AS v FROM
+        r = safe_query(cur, """SELECT AVG(score_per_min) AS v FROM
                           (SELECT score_per_min FROM math_session ORDER BY started_at DESC LIMIT 5) x""", one=True)
-        return _num(r["v"]) if r else None
+        return to_num(r["v"]) if r else None
     if t == "applications_sent":
-        r = _safe(cur, "SELECT COUNT(*) AS n FROM career_application WHERE applied_at >= %s",
+        r = safe_query(cur, "SELECT COUNT(*) AS n FROM career_application WHERE applied_at >= %s",
                   (goal["created_at"].date(),), one=True)
         return r["n"] if r else None
     if t == "weight_kg":
-        r = _safe(cur, "SELECT weight FROM weight_log ORDER BY date DESC, created_at DESC LIMIT 1", one=True)
-        return _num(r["weight"]) if r else None
+        r = safe_query(cur, "SELECT weight FROM weight_log ORDER BY date DESC, created_at DESC LIMIT 1", one=True)
+        return to_num(r["weight"]) if r else None
     return None
 
 
-def _ratio(cur, goal, current):
+def metric_ratio(cur, goal, current):
     m = goal["metric"]
     target = m["target"]
     if current is None or not target:
         return None
     if m["type"] == "weight_kg":
-        first = _safe(cur, "SELECT weight FROM weight_log WHERE date >= %s ORDER BY date, created_at LIMIT 1",
+        first = safe_query(cur, "SELECT weight FROM weight_log WHERE date >= %s ORDER BY date, created_at LIMIT 1",
                       (goal["created_at"].date(),), one=True)
         start = float(first["weight"]) if first else current
         if start == target:
@@ -281,23 +233,23 @@ def goal_progress(cur, goal):
     """Measured progress of one goal from dashboard data (missing modules -> None)."""
     today = local_today()
     out = {"days_left": (goal["target_date"] - today).days if goal["target_date"] else None}
-    concepts = _concept_progress(cur, goal["concept_ids"])
+    concepts = concept_progress(cur, goal["concept_ids"])
     if concepts:
         out["intel"] = concepts
     if goal["project_ids"]:
-        names = _safe(cur, "SELECT id, name FROM projects WHERE id = ANY(%s)", (list(goal["project_ids"]),)) or []
+        names = safe_query(cur, "SELECT id, name FROM projects WHERE id = ANY(%s)", (list(goal["project_ids"]),)) or []
         out["projects"] = [r["name"] for r in names]
-        out["focus_hours_7d"] = _focus_hours(cur, goal["project_ids"], 7)
-        out["focus_hours_30d"] = _focus_hours(cur, goal["project_ids"], 30)
+        out["focus_hours_7d"] = focus_hours(cur, goal["project_ids"], 7)
+        out["focus_hours_30d"] = focus_hours(cur, goal["project_ids"], 30)
     if goal["application_ids"]:
-        out["applications"] = _safe(cur, """
+        out["applications"] = safe_query(cur, """
             SELECT id, company, role, status, deadline FROM career_application WHERE id = ANY(%s)
             ORDER BY deadline NULLS LAST""", (list(goal["application_ids"]),)) or []
     if goal["metric"]:
-        current = _metric_current(cur, goal, concepts)
+        current = metric_current(cur, goal, concepts)
         out["metric"] = {**goal["metric"], "label": METRICS[goal["metric"]["type"]][0],
                          "unit": METRICS[goal["metric"]["type"]][1], "current": current,
-                         "progress": _ratio(cur, goal, current)}
+                         "progress": metric_ratio(cur, goal, current)}
     # A simple, explainable signal; the model judges the rest.
     risks = []
     dl = out["days_left"]
@@ -316,7 +268,7 @@ def goal_progress(cur, goal):
     return out
 
 
-def _serialize(v):
+def serialize(v):
     if isinstance(v, (date, datetime)):
         return v.isoformat()
     return v
@@ -329,11 +281,11 @@ def goals_with_progress(cur, include_inactive=False, snapshots=False):
     goals = cur.fetchall()
     out = []
     for g in goals:
-        item = {k: _serialize(v) for k, v in g.items()}
+        item = {k: serialize(v) for k, v in g.items()}
         if g["status"] == "active":
             item["progress"] = goal_progress(cur, g)
             if snapshots:
-                last = _safe(cur, """SELECT progress, taken_at FROM agent_goal_snapshot WHERE goal_id = %s
+                last = safe_query(cur, """SELECT progress, taken_at FROM agent_goal_snapshot WHERE goal_id = %s
                                       ORDER BY taken_at DESC LIMIT 1""", (g["id"],), one=True)
                 item["last_weekly_snapshot"] = ({"taken_at": last["taken_at"].isoformat(), **last["progress"]}
                                                 if last else None)
@@ -387,23 +339,20 @@ def save_weekly_review(cur, text, session_id=None):
     cur.execute("""SELECT 1 FROM agent_message WHERE kind = 'weekly_review'
                    AND created_at > NOW() - INTERVAL '6 days'""")
     if cur.fetchone():
-        raise ValueError("a weekly review was already written in the last 6 days")
+        raise Conflict("A weekly review was already written in the last 6 days")
     cur.execute("""INSERT INTO agent_message (role, text, status, session_id, kind)
                    VALUES ('agent', %s, 'sent', %s, 'weekly_review') RETURNING id""", (text[:6000], session_id))
     message_id = cur.fetchone()["id"]
     for g in goals_with_progress(cur):
         cur.execute("INSERT INTO agent_goal_snapshot (goal_id, progress) VALUES (%s, %s)",
-                    (g["id"], json.dumps(g["progress"], default=_serialize)))
+                    (g["id"], json.dumps(g["progress"], default=serialize)))
     return message_id
 
 
-# ---------- proposals (created by the agent, applied by the owner) ----------
-
-def _pending_limit(cur):
-    from routers import agent
+def ensure_proposal_capacity(cur):
     cur.execute("SELECT COUNT(*) AS n FROM agent_proposal WHERE status = 'pending'")
-    if cur.fetchone()["n"] >= agent.MAX_PENDING_PROPOSALS:
-        raise ValueError(f"{agent.MAX_PENDING_PROPOSALS} proposals are already waiting for the owner")
+    if cur.fetchone()["n"] >= MAX_PENDING_PROPOSALS:
+        raise Conflict(f"{MAX_PENDING_PROPOSALS} proposals are already waiting for the owner")
 
 
 def propose_profile(cur, about, summary, source="brain", model=None):
@@ -412,7 +361,7 @@ def propose_profile(cur, about, summary, source="brain", model=None):
         raise ValueError(f"about must be 1-{MAX_ABOUT_CHARS} characters")
     if about == get_about(cur)["about"].strip():
         return None
-    _pending_limit(cur)
+    ensure_proposal_capacity(cur)
     cur.execute("UPDATE agent_proposal SET status = 'superseded', resolved_at = NOW() "
                 "WHERE kind = 'profile_update' AND status = 'pending'")
     cur.execute("""INSERT INTO agent_proposal (kind, tool, data, summary, source, model)
@@ -421,12 +370,12 @@ def propose_profile(cur, about, summary, source="brain", model=None):
     return cur.fetchone()["id"]
 
 
-def _check_links(cur, fields):
+def check_links(cur, fields):
     for key, table in (("concept_ids", "knowledge_concepts"), ("project_ids", "projects"),
                        ("application_ids", "career_application")):
         ids = fields.get(key)
         if ids:
-            found = _safe(cur, f"SELECT id FROM {table} WHERE id = ANY(%s)", (ids,))
+            found = safe_query(cur, f"SELECT id FROM {table} WHERE id = ANY(%s)", (ids,))
             missing = set(ids) - {r["id"] for r in (found or [])}
             if missing:
                 raise ValueError(f"{key}: unknown id(s) {sorted(missing)}")
@@ -438,30 +387,30 @@ def propose_goal(cur, fields, summary, goal_id=None, source="brain", model=None)
         fields = clean_goal(fields)
         kind, tool = "goal_create", "propose_goal"
     else:
-        if not _goal_row(cur, goal_id):
-            raise ValueError("goal not found")
+        if not goal_row(cur, goal_id):
+            raise NotFound("Goal not found")
         fields = clean_goal(fields, partial=True)
         if not fields:
             raise ValueError("nothing to change")
         kind, tool = "goal_update", "propose_goal_update"
-    _check_links(cur, fields)
-    _pending_limit(cur)
+    check_links(cur, fields)
+    ensure_proposal_capacity(cur)
     if goal_id is not None:
         cur.execute("""UPDATE agent_proposal SET status = 'superseded', resolved_at = NOW()
                        WHERE kind = 'goal_update' AND status = 'pending' AND (data->>'goal_id')::int = %s""",
                     (goal_id,))
-    data = {"fields": {k: _serialize(v) for k, v in fields.items()}, "goal_id": goal_id}
+    data = {"fields": {k: serialize(v) for k, v in fields.items()}, "goal_id": goal_id}
     cur.execute("""INSERT INTO agent_proposal (kind, tool, data, summary, source, model)
                    VALUES (%s, %s, %s, %s, %s, %s) RETURNING id""",
                 (kind, tool, json.dumps(data), summary[:300], source, model))
     return cur.fetchone()["id"]
 
 
-def _names(cur, table, ids):
+def link_labels(cur, table, ids):
     if not ids:
         return []
     col = "company || ' — ' || role" if table == "career_application" else "name"
-    rows = _safe(cur, f"SELECT id, {col} AS label FROM {table} WHERE id = ANY(%s)", (list(ids),)) or []
+    rows = safe_query(cur, f"SELECT id, {col} AS label FROM {table} WHERE id = ANY(%s)", (list(ids),)) or []
     labels = {r["id"]: r["label"] for r in rows}
     return [labels.get(i, f"#{i}") for i in ids]
 
@@ -481,7 +430,7 @@ def goal_text(cur, g):
     for key, table, label in (("concept_ids", "knowledge_concepts", "Concepts"), ("project_ids", "projects", "Projects"),
                               ("application_ids", "career_application", "Applications")):
         if g.get(key):
-            lines.append(f"{label}: " + ", ".join(_names(cur, table, g[key])))
+            lines.append(f"{label}: " + ", ".join(link_labels(cur, table, g[key])))
     if g.get("description"):
         lines += ["", g["description"]]
     return "\n".join(lines)
@@ -495,10 +444,10 @@ def proposal_view(cur, p):
     fields = data.get("fields") or {}
     if p["kind"] == "goal_create":
         return {"title": f"New goal: {fields.get('title', '')}", "before": "", "after": goal_text(cur, fields)}
-    current = _goal_row(cur, data.get("goal_id"))
+    current = goal_row(cur, data.get("goal_id"))
     if not current:
         return {"title": "Goal (deleted)", "before": "", "after": ""}
-    before = {k: _serialize(v) for k, v in current.items()}
+    before = {k: serialize(v) for k, v in current.items()}
     return {"title": f"Goal: {current['title']}", "before": goal_text(cur, before),
             "after": goal_text(cur, {**before, **fields})}
 
@@ -514,10 +463,10 @@ def accept(cur, p):
     if p["kind"] == "goal_create":
         goal_id = insert_goal(cur, fields, created_by="agent")
         return {"type": "goal_create", "goal_id": goal_id}
-    current = _goal_row(cur, data.get("goal_id"))
+    current = goal_row(cur, data.get("goal_id"))
     if not current:
-        raise ValueError("the goal no longer exists")
-    before = {k: _serialize(current[k]) for k in fields}
+        raise NotFound("The goal no longer exists")
+    before = {k: serialize(current[k]) for k in fields}
     update_goal(cur, current["id"], fields)
     return {"type": "goal_update", "goal_id": current["id"], "before": before}
 
@@ -531,31 +480,19 @@ def undo(cur, u):
         update_goal(cur, u["goal_id"], clean_goal(u["before"], partial=True))
 
 
-# ---------- endpoints (owner) ----------
-
-def _conn():
-    from routers import agent
-    return agent._conn()
-
-
-def _cur(conn):
-    from routers import agent
-    return agent._dict_cur(conn)
-
-
-def _options(cur):
-    concepts = _safe(cur, """
+def link_options(cur):
+    concepts = safe_query(cur, """
         WITH RECURSIVE t AS (
             SELECT id, name::text AS path FROM knowledge_concepts WHERE parent_concept_id IS NULL
             UNION ALL SELECT k.id, t.path || ' › ' || k.name FROM knowledge_concepts k JOIN t ON k.parent_concept_id = t.id)
         SELECT id, path AS label FROM t ORDER BY path LIMIT 1000""") or []
-    projects = _safe(cur, "SELECT id, name AS label FROM projects WHERE status = 'active' ORDER BY name") or []
-    apps = _safe(cur, """SELECT id, company || ' — ' || role AS label FROM career_application
+    projects = safe_query(cur, "SELECT id, name AS label FROM projects WHERE status = 'active' ORDER BY name") or []
+    apps = safe_query(cur, """SELECT id, company || ' — ' || role AS label FROM career_application
                          ORDER BY updated_at DESC LIMIT 200""") or []
     return {"concepts": concepts, "projects": projects, "applications": apps}
 
 
-def _profile_out(cur):
+def profile_view(cur):
     about = get_about(cur)
     goals = goals_with_progress(cur, include_inactive=True)
     cur.execute("""SELECT id, text, created_at FROM agent_message WHERE kind = 'weekly_review'
@@ -563,91 +500,36 @@ def _profile_out(cur):
     review = cur.fetchone()
     return {
         "about": about["about"],
-        "updated_at": _serialize(about["updated_at"]),
+        "updated_at": serialize(about["updated_at"]),
         "goals": goals,
         "interview_needed": not about["about"].strip() and not goals,
         "areas": list(AREAS),
         "metrics": [{"type": k, "label": v[0], "unit": v[1], "source": v[2]} for k, v in METRICS.items()],
-        "options": _options(cur),
+        "options": link_options(cur),
         "last_weekly_review": ({**review, "created_at": review["created_at"].isoformat()} if review else None),
         "weekly_review": {"weekday": WEEKLY_REVIEW_DAY, "hour": WEEKLY_REVIEW_HOUR},
     }
 
 
-def _run(fn):
-    conn = _conn()
-    try:
-        cur = _cur(conn)
-        out = fn(cur)
-        conn.commit()
-        return out
-    except ValueError as e:
-        conn.rollback()
-        raise HTTPException(400, str(e))
-    except HTTPException:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
-
-@router.get("/profile")
-def get_profile():
-    return _run(_profile_out)
-
-
-@router.put("/profile")
-def put_profile(payload: dict = Body(...)):
-    about = str(payload.get("about") or "").strip()
+def set_about(cur, about):
+    """Owner edit of the 'about me' text; pending profile proposals become stale."""
     if len(about) > MAX_ABOUT_CHARS:
-        raise HTTPException(400, f"At most {MAX_ABOUT_CHARS} characters")
-
-    def fn(cur):
-        cur.execute("UPDATE agent_profile SET about = %s, updated_at = NOW() WHERE id = 1", (about,))
-        cur.execute("UPDATE agent_proposal SET status = 'stale', resolved_at = NOW() "
-                    "WHERE kind = 'profile_update' AND status = 'pending'")
-        emit_agent_event(cur, "profile_changed", {})
-        return _profile_out(cur)
-    return _run(fn)
+        raise Invalid(f"At most {MAX_ABOUT_CHARS} characters")
+    cur.execute("UPDATE agent_profile SET about = %s, updated_at = NOW() WHERE id = 1", (about,))
+    cur.execute("UPDATE agent_proposal SET status = 'stale', resolved_at = NOW() "
+                "WHERE kind = 'profile_update' AND status = 'pending'")
 
 
-@router.post("/goals")
-def create_goal(payload: dict = Body(...)):
-    def fn(cur):
-        fields = clean_goal(payload)
-        _check_links(cur, fields)
-        goal_id = insert_goal(cur, fields)
-        emit_agent_event(cur, "goal_changed", {"goal_id": goal_id, "title": fields["title"], "change": "created"})
-        return _profile_out(cur)
-    return _run(fn)
-
-
-@router.patch("/goals/{goal_id}")
-def patch_goal(goal_id: int, payload: dict = Body(...)):
-    def fn(cur):
-        fields = clean_goal(payload, partial=True)
-        _check_links(cur, fields)
-        if fields.get("status") == "active":
-            cur.execute("SELECT status FROM agent_goal WHERE id = %s", (goal_id,))
-            row = cur.fetchone()
-            if row and row["status"] != "active":
-                cur.execute("SELECT COUNT(*) AS n FROM agent_goal WHERE status = 'active'")
-                if cur.fetchone()["n"] >= MAX_ACTIVE_GOALS:
-                    raise ValueError(f"at most {MAX_ACTIVE_GOALS} active goals")
-        update_goal(cur, goal_id, fields)
-        cur.execute("""UPDATE agent_proposal SET status = 'stale', resolved_at = NOW()
-                       WHERE kind = 'goal_update' AND status = 'pending' AND (data->>'goal_id')::int = %s""",
-                    (goal_id,))
-        emit_agent_event(cur, "goal_changed", {"goal_id": goal_id, "change": sorted(fields)})
-        return _profile_out(cur)
-    return _run(fn)
-
-
-@router.delete("/goals/{goal_id}")
-def delete_goal(goal_id: int):
-    def fn(cur):
-        cur.execute("DELETE FROM agent_goal WHERE id = %s", (goal_id,))
-        if not cur.rowcount:
-            raise HTTPException(404, "Goal not found")
-        return _profile_out(cur)
-    return _run(fn)
+def owner_update_goal(cur, goal_id, payload):
+    """Owner edit of a goal; pending agent proposals for it become stale."""
+    fields = clean_goal(payload, partial=True)
+    check_links(cur, fields)
+    if fields.get("status") == "active":
+        row = goal_row(cur, goal_id)
+        if row and row["status"] != "active":
+            cur.execute("SELECT COUNT(*) AS n FROM agent_goal WHERE status = 'active'")
+            if cur.fetchone()["n"] >= MAX_ACTIVE_GOALS:
+                raise Conflict(f"At most {MAX_ACTIVE_GOALS} active goals")
+    update_goal(cur, goal_id, fields)
+    cur.execute("""UPDATE agent_proposal SET status = 'stale', resolved_at = NOW()
+                   WHERE kind = 'goal_update' AND status = 'pending' AND (data->>'goal_id')::int = %s""", (goal_id,))

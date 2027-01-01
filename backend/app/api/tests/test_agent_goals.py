@@ -5,42 +5,31 @@ from datetime import datetime, timedelta
 from unittest.mock import patch
 
 from psycopg2.extras import RealDictCursor
+from tests.agent_support import AgentDBTestCase, ScriptedLLM, call
 
-from routers import agent_brain, agent_goals
+from agent import config as agent_config
+from agent import goals as agent_goals
+from agent.brain import llm as brain_llm
+from agent.brain import session as brain_session
 from routers.tz import local_now, local_today
-from tests.test_agent_brain import AgentBrainTests, ScriptedLLM, call
 
 
 @unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "set TEST_DATABASE_URL to run against Postgres")
-class AgentGoalsTests(AgentBrainTests):
+class AgentGoalsTests(AgentDBTestCase):
     """Profile + goals: owner edits, agent proposals, progress and the weekly review."""
-
-    test_session = test_guidelines_and_tool_toggles = test_reacts_to_activity_after_idle_delay = None
-    test_chat = test_write_limit_per_session = None
-
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
-        from routers import agent, intel, intel_review
-        app = FastAPI()
-        for r in (intel.router, intel_review.router, agent.router, agent_goals.router):
-            app.include_router(r)
-        cls.c = TestClient(app)
 
     def test_owner_goals_and_agent_proposals(self):
         c = self.c
         prof = self.ok(c.get("/agent/profile"))
         self.assertTrue(prof["interview_needed"])
         cur = self.db.cursor(cursor_factory=RealDictCursor)
-        self.assertIn("interview", agent_brain.situation(cur)["owner"]["profile_missing"])
+        self.assertIn("interview", brain_session.situation(cur)["owner"]["profile_missing"])
         self.db.commit()
 
         cid = self.ok(c.post("/knowledge/concepts/new", json={"name": "Estadística"}))["id"]
         self.ok(c.post("/knowledge/block/new", json={"concept_id": cid, "block_type": "definition",
                                                      "content": "# Varianza\n{{c1::E[(X-μ)^2]}} mide la dispersión."}))
-        self.ok(c.post("/agent/goals", json={"title": "x", "area": "nope"}), 400)
+        self.ok(c.post("/agent/goals", json={"title": "x", "area": "nope"}), 422)
         self.ok(c.post("/agent/goals", json={"title": "x", "concept_ids": [999999]}), 400)
         exam = (local_today() + timedelta(days=10)).isoformat()
         prof = self.ok(c.post("/agent/goals", json={
@@ -74,8 +63,8 @@ class AgentGoalsTests(AgentBrainTests):
                      reason="Ya no es urgente")]},
             {"content": None, "tool_calls": [call("finish", summary="Proposed profile and goals.")]},
         ])
-        with patch.object(agent_brain, "chat", llm):
-            res = agent_brain.run_session(force=True)
+        with patch.object(brain_llm, "chat", llm):
+            res = brain_session.run_session(force=True)
         self.assertEqual(res["status"], "done", res)
         situation = json.loads(llm.seen[0][1]["content"].split("\n", 1)[1])
         self.assertEqual(situation["owner"]["goals"][0]["title"], "Aprobar Estadística")
@@ -114,12 +103,12 @@ class AgentGoalsTests(AgentBrainTests):
         self.ok(c.post("/agent/goals", json={"title": "Prácticas quant", "area": "career",
                                              "metric": {"type": "applications_sent", "target": 10}}))
         tz = local_now().tzinfo
-        days = (agent_goals.WEEKLY_REVIEW_DAY - local_now().weekday()) % 7
+        days = (agent_config.WEEKLY_REVIEW_DAY - local_now().weekday()) % 7
         day = (local_now() + timedelta(days=days)).date()
-        before = datetime(day.year, day.month, day.day, agent_goals.WEEKLY_REVIEW_HOUR - 1, 0, tzinfo=tz)
+        before = datetime(day.year, day.month, day.day, agent_config.WEEKLY_REVIEW_HOUR - 1, 0, tzinfo=tz)
         at = before + timedelta(hours=1, minutes=30)
-        self.assertFalse(agent_brain.weekly_review_due(before))
-        self.assertTrue(agent_brain.weekly_review_due(at))
+        self.assertFalse(brain_session.weekly_review_is_due(before))
+        self.assertTrue(brain_session.weekly_review_is_due(at))
 
         text = "## Prácticas quant\nVas 0/10 candidaturas: esta semana envía 3. Riesgo: nada enviado aún."
         llm = ScriptedLLM([
@@ -127,8 +116,8 @@ class AgentGoalsTests(AgentBrainTests):
                                              call("weekly_review", text=text)]},
             {"content": None, "tool_calls": [call("finish", summary="Weekly review posted.")]},
         ])
-        with patch.object(agent_brain, "chat", llm):
-            res = agent_brain.run_session(force=True, trigger="weekly")
+        with patch.object(brain_llm, "chat", llm):
+            res = brain_session.run_session(force=True, trigger="weekly")
         self.assertIn("WEEKLY REVIEW", llm.seen[0][2]["content"])
         second = self.sql("SELECT result FROM agent_session_step WHERE session_id = %s AND tool = 'weekly_review' "
                           "ORDER BY n DESC LIMIT 1", res["session_id"])[0][0]
@@ -137,7 +126,7 @@ class AgentGoalsTests(AgentBrainTests):
         msgs = self.ok(c.get("/agent/chat"))["messages"]
         self.assertEqual(msgs[-1]["kind"], "weekly_review")
         self.assertEqual(self.ok(c.get("/agent/profile"))["last_weekly_review"]["text"], text)
-        self.assertFalse(agent_brain.weekly_review_due(at))
+        self.assertFalse(brain_session.weekly_review_is_due(at))
         # Next week the model sees last week's snapshot to compare.
         goal = agent_goals.goals_with_progress(self.db.cursor(cursor_factory=RealDictCursor), snapshots=True)[0]
         self.db.commit()

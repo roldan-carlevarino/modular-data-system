@@ -1,37 +1,42 @@
 import os
 import unittest
-
-from psycopg2.extras import RealDictCursor
 from unittest.mock import patch
 
-from routers import agent
+from psycopg2.extras import RealDictCursor
+
+from agent import api as agent_api
+from agent import proposals as agent_proposals
+from agent import rules as agent_rules
+from agent import schema as agent_schema
+from agent import text as agent_text
+from agent import writing as agent_writing
 
 
 class AgentUnitTests(unittest.TestCase):
     def test_todo_markers_are_case_sensitive(self):
-        self.assertTrue(agent.TODO_RE.search("Falta TODO: la demostración"))
-        self.assertTrue(agent.TODO_RE.search("La fórmula es ???"))
-        self.assertIsNone(agent.TODO_RE.search("Para todo x se cumple"))  # Spanish "todo"
+        self.assertTrue(agent_text.TODO_RE.search("Falta TODO: la demostración"))
+        self.assertTrue(agent_text.TODO_RE.search("La fórmula es ???"))
+        self.assertIsNone(agent_text.TODO_RE.search("Para todo x se cumple"))  # Spanish "todo"
 
     def test_empty_sections(self):
         body = "# T\n## Intuición\n## Ejemplo\nTexto\n### Nota\n"
-        self.assertEqual(agent.empty_sections(body), ["## Intuición", "### Nota"])
+        self.assertEqual(agent_text.empty_sections(body), ["## Intuición", "### Nota"])
 
     def test_validate_complete_keeps_existing_text(self):
         old = "# Varianza\nMide la dispersión.\nTODO: fórmula"
         good = {"action": "edit", "confidence": 0.8, "summary": "Added formula",
                 "content": "# Varianza\nMide la dispersión.\n\n$$\\sigma^2 = E[(X-\\mu)^2]$$ y un ejemplo completo."}
-        self.assertTrue(agent.validate_output("complete", old, good)[0])
+        self.assertTrue(agent_writing.validate_output("complete", old, good)[0])
         dropped = {**good, "content": "# Varianza\nOtra cosa totalmente distinta con mucho texto nuevo aquí, " * 2}
-        self.assertEqual(agent.validate_output("complete", old, dropped)[1], "completion dropped existing text")
-        self.assertEqual(agent.validate_output("complete", old, {**good, "confidence": 0.3})[1], "low confidence (0.30)")
-        self.assertEqual(agent.validate_output("complete", old, {"action": "skip"})[1], "model skipped")
+        self.assertEqual(agent_writing.validate_output("complete", old, dropped)[1], "completion dropped existing text")
+        self.assertEqual(agent_writing.validate_output("complete", old, {**good, "confidence": 0.3})[1], "low confidence (0.30)")
+        self.assertEqual(agent_writing.validate_output("complete", old, {"action": "skip"})[1], "model skipped")
 
     def test_validate_rewrite_keeps_display_formulas(self):
         old = "# Bayes\n$$P(A|B) = \\frac{P(B|A)P(A)}{P(B)}$$\nTexto " + "x " * 40
         new = {"action": "edit", "confidence": 0.9, "summary": "Clearer",
                "content": "# Bayes\nIntuición primero. " + "y " * 60}
-        self.assertEqual(agent.validate_output("rewrite", old, new)[1], "rewrite dropped a display formula")
+        self.assertEqual(agent_writing.validate_output("rewrite", old, new)[1], "rewrite dropped a display formula")
 
 
 @unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "set TEST_DATABASE_URL to run against Postgres")
@@ -41,8 +46,9 @@ class AgentIntegrationTests(unittest.TestCase):
         import psycopg2
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
-        from routers import intel, intel_review
         from tests.test_intel_review import BASE_SCHEMA
+
+        from routers import intel, intel_review
 
         real_connect = psycopg2.connect
         url = os.environ["TEST_DATABASE_URL"]
@@ -59,11 +65,11 @@ class AgentIntegrationTests(unittest.TestCase):
         conn.commit()
         conn.close()
         intel_review.migrate()
-        agent.migrate()
+        agent_schema.migrate()
         app = FastAPI()
         app.include_router(intel.router)
         app.include_router(intel_review.router)
-        app.include_router(agent.router)
+        app.include_router(agent_api.router)
         cls.c = TestClient(app)
         cls.db = real_connect(url)
 
@@ -84,9 +90,8 @@ class AgentIntegrationTests(unittest.TestCase):
         return rows
 
     def propose(self, block_id, content):
-        from routers import agent
         cur = self.db.cursor(cursor_factory=RealDictCursor)
-        pid = agent.propose_block_edit(cur, block_id, content, "test", "rewrite", "llm")
+        pid = agent_proposals.propose_block_edit(cur, block_id, content, "test", "rewrite", "llm")
         self.db.commit()
         return pid
 
@@ -118,9 +123,9 @@ class AgentIntegrationTests(unittest.TestCase):
         # Rule actions: the typo link fix is only PROPOSED (notes are never edited on the
         # agent's own), the unknown one becomes a reminder.
         self.assertIn("[[Varianze]]", self.sql("SELECT content FROM knowledge_blocks WHERE id = %s", links)[0][0])
-        brief = self.ok(c.get("/agent/briefing"))
-        self.assertEqual(brief["pending_proposals"], 1)
-        texts = " ".join(r["text"] for r in brief["reminders"])
+        self.assertEqual(self.ok(c.get("/agent/overview"))["counts"]["pending_proposals"], 1)
+        reminders = self.ok(c.get("/agent/reminders"))
+        texts = " ".join(r["text"] for r in reminders)
         self.assertIn("[[Curtosis]]", texts)
         self.assertIn("Tesis", texts)
         [prop] = self.ok(c.get("/agent/proposals"))
@@ -158,7 +163,7 @@ class AgentIntegrationTests(unittest.TestCase):
         self.sql("UPDATE knowledge_block_revision SET created_at = NOW() - INTERVAL '2 days'")
         self.sql("UPDATE agent_task SET status = 'done' WHERE status = 'pending'")
         self.sql("UPDATE agent_finding SET status = 'open' WHERE kind = 'block_todo'")
-        agent.plan(self.db.cursor(cursor_factory=RealDictCursor))
+        agent_rules.plan(self.db.cursor(cursor_factory=RealDictCursor))
         self.db.commit()
         task = self.ok(c.post("/agent/worker/claim", json={"worker_id": "mac"}))["task"]
         self.assertEqual(task["kind"], "complete")
@@ -169,7 +174,7 @@ class AgentIntegrationTests(unittest.TestCase):
         self.assertEqual(self.sql("SELECT status FROM agent_finding WHERE kind = 'block_todo'")[0][0], "skipped")
 
         self.sql("UPDATE agent_finding SET status = 'open' WHERE kind = 'block_todo'")
-        agent.plan(self.db.cursor(cursor_factory=RealDictCursor))
+        agent_rules.plan(self.db.cursor(cursor_factory=RealDictCursor))
         self.db.commit()
         task = self.ok(c.post("/agent/worker/claim", json={"worker_id": "mac"}))["task"]
         good = {"action": "edit", "confidence": 0.9, "summary": "Filled formula and example",
@@ -193,7 +198,7 @@ class AgentIntegrationTests(unittest.TestCase):
         # Reminders can be closed; the watch gets one plain-ASCII line.
         watch = self.ok(c.get("/agent/watch"))
         self.assertTrue(watch["text"].isascii())
-        rid = brief["reminders"][0]["id"]
+        rid = reminders[0]["id"]
         self.ok(c.post(f"/agent/reminders/{rid}", json={"status": "done"}))
         self.ok(c.post(f"/agent/reminders/{rid}", json={"status": "done"}), 404)
 
@@ -201,13 +206,13 @@ class AgentIntegrationTests(unittest.TestCase):
         for i in range(3):
             self.sql("""INSERT INTO agent_action (kind, finding_kind, summary, status, undone_at)
                         VALUES ('complete', 'block_thin', 'x', 'undone', NOW())""")
-        self.assertIn("Thin block", self.ok(c.get("/agent/briefing"))["paused_kinds"])
+        paused = self.ok(c.get("/agent/overview"))["status"]["paused"]
+        self.assertIn("Thin block", [p["label"] for p in paused])
 
         # Fixing the problem resolves the finding (and its reminder) on the next cycle.
         self.ok(c.put(f"/knowledge/block/{links}", json={"content": "# Resumen\nVer [[Varianza]] para los momentos."}))
         self.ok(c.post("/agent/run"))
         self.assertEqual(self.sql("SELECT status FROM agent_finding WHERE kind = 'broken_link'")[0][0], "resolved")
-
 
     def test_agent_safety(self):
         c = self.c

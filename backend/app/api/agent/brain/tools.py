@@ -1,0 +1,117 @@
+"""Tool catalogue offered to the model: JSON schemas, categories and handlers.
+
+Categories drive limits and the settings UI:
+  read        – inspect the dashboard (no side effects)
+  propose     – suggest a change the owner accepts or rejects (notes, concept tree, profile, goals)
+  act         – change something directly (reminders, tasks, calendar, new concepts/notes); undoable
+  communicate – talk to the owner (chat, weekly review) or manage the agent's own memory
+"""
+from agent.brain import read_tools as r
+from agent.brain import write_tools as w
+
+S, I, N = {"type": "string"}, {"type": "integer"}, {"type": "number"}
+IDS = {"type": "array", "items": I}
+AREA = {"type": "string", "enum": ["study", "career", "health", "project", "personal"]}
+METRIC = {"type": "string", "enum": ["recall", "focus_hours_per_week", "gym_sessions_per_week", "sleep_hours_avg",
+                                     "math_score_per_min", "applications_sent", "weight_kg"]}
+GOAL_PROPS = {"title": S, "description": S, "area": AREA, "priority": {"type": "integer", "enum": [1, 2, 3]},
+              "target_date": S, "metric_type": METRIC, "metric_target": N,
+              "concept_ids": IDS, "project_ids": IDS, "application_ids": IDS, "reason": S}
+
+# name -> (category, handler, description, properties, required)
+_CATALOGUE = {
+    # --- read ---
+    "goals": ("read", r.t_goals, "The owner's profile and goals with measured progress (and last week's snapshot).", {}, []),
+    "search_notes": ("read", r.t_search_notes, "Full-text search over Intel concepts and blocks.",
+                     {"query": S, "limit": I}, ["query"]),
+    "read_concept": ("read", r.t_read_concept, "A concept: its path, children, blocks (content) and recall.",
+                     {"concept_id": I}, ["concept_id"]),
+    "read_block": ("read", r.t_read_block, "A block's full markdown, its review cards and who edited it last.",
+                   {"block_id": I}, ["block_id"]),
+    "concept_tree": ("read", r.t_concept_tree, "The Intel concept tree (id, name, parent, number of blocks).", {}, []),
+    "list_issues": ("read", r.t_list_issues, "Problems found by cheap detectors (incomplete/thin blocks, empty "
+                    "concepts, broken links, weak explanations, fading concepts, duplicates, undocumented projects).",
+                    {"kind": S, "limit": I}, []),
+    "review_stats": ("read", r.t_review_stats, "Spaced-repetition state: due cards, retention, weakest concepts.", {}, []),
+    "schedule": ("read", r.t_schedule, "Calendar events and today's tasks for the next days.", {"days": I}, []),
+    "focus_stats": ("read", r.t_focus_stats, "Pomodoro focus hours per project and how many Intel blocks document "
+                    "each one.", {"days": I}, []),
+    "projects": ("read", r.t_projects, "Active projects with recent focus hours and linked Intel concepts.", {}, []),
+    "library": ("read", r.t_library, "Library items (papers, books, courses...): recent ones, or search by text / "
+                "filter by status (e.g. reading, done, to_read).", {"query": S, "status": S, "limit": I}, []),
+    "read_library_item": ("read", r.t_read_library_item, "A Library item with its summary, the owner's reading "
+                          "notes, highlights and tags.", {"item_id": I}, ["item_id"]),
+    "search_sources": ("read", r.t_search_sources, "Full-text search over ingested source documents (Knowledge "
+                       "Engine). Use it to ground what you write in real sources.",
+                       {"query": S, "limit": I}, ["query"]),
+    "welfare_today": ("read", r.t_welfare_today, "Today's Welfare Index breakdown (water, exercise, nutrition, "
+                      "mental, study, memory).", {}, []),
+    "health": ("read", r.t_health, "Recent health data: gym sessions, water, weight, sleep/stress journal and "
+               "today's menu.", {"days": I}, []),
+    "math_stats": ("read", r.t_math_stats, "Mental-math trainer: recent sessions and weakest operations.", {}, []),
+    "careers": ("read", r.t_careers, "Job search: active applications (status, deadlines), best unreviewed "
+                "opportunities by fit (with skill gaps) and the owner's skills.", {}, []),
+    "news": ("read", r.t_news, "Top-ranked RSS articles (ml, markets, quant, politics).",
+             {"category": S, "limit": I}, []),
+    # --- propose (the owner accepts or rejects) ---
+    "patch_block": ("propose", w.t_patch_block, "PROPOSE a small, exact edit of one of the owner's notes: replace "
+                    "ONE occurrence of `find` with `replace`. Not applied until he accepts. For longer changes use "
+                    "request_writing.", {"block_id": I, "find": S, "replace": S, "reason": S},
+                    ["block_id", "find", "replace", "reason"]),
+    "request_writing": ("propose", w.t_request_writing, "Ask the local writer model (owner's Mac) to write long "
+                        "content with your precise instructions: 'complete' or 'rewrite' an existing note -> a "
+                        "PROPOSAL he reviews; 'create' the first note of an empty concept -> added directly, "
+                        "marked as written by you.",
+                        {"kind": {"type": "string", "enum": ["complete", "rewrite", "create"]}, "block_id": I,
+                         "concept_id": I, "instructions": S}, ["kind", "instructions"]),
+    "move_concept": ("propose", w.t_move_concept, "PROPOSE moving a concept under a new parent (null = top level).",
+                     {"concept_id": I, "new_parent_id": I, "reason": S}, ["concept_id", "reason"]),
+    "propose_profile": ("propose", w.t_propose_profile, "PROPOSE a new version of the owner's 'about me' text "
+                        "(full text, his voice, concise).", {"about": S, "reason": S}, ["about", "reason"]),
+    "propose_goal": ("propose", w.t_propose_goal, "PROPOSE a new goal (priority 1 = highest; target_date "
+                     "YYYY-MM-DD; optional metric; link the Intel concepts / projects / job applications it depends "
+                     "on).", GOAL_PROPS, ["title", "area", "reason"]),
+    "propose_goal_update": ("propose", w.t_propose_goal_update, "PROPOSE changes to an existing goal (only the "
+                            "fields that change; status done or archived to close it).",
+                            {"goal_id": I, "status": {"type": "string", "enum": ["active", "done", "archived"]},
+                             **GOAL_PROPS}, ["goal_id", "reason"]),
+    # --- act (direct, undoable) ---
+    "create_concept": ("act", w.t_create_concept, "Create a new (empty) concept under a parent. Follow with "
+                       "request_writing(create).", {"name": S, "parent_id": I, "reason": S}, ["name", "reason"]),
+    "link_concept_project": ("act", w.t_link_concept_project, "Link an Intel concept to a project (metadata only).",
+                             {"concept_id": I, "project_id": I}, ["concept_id", "project_id"]),
+    "create_reminder": ("act", w.t_create_reminder, "Show the owner a short reminder (dashboard + watch). "
+                        "Actionable, max 120 chars.", {"text": S, "block_id": I, "concept_id": I}, ["text"]),
+    "create_task": ("act", w.t_create_task, "Add a one-off task to the owner's daily tasks.",
+                    {"title": S, "date": S,
+                     "part_of_day": {"type": "string", "enum": ["morning", "afternoon", "evening"]}}, ["title"]),
+    "create_calendar_event": ("act", w.t_create_calendar_event, "Add a time block to the calendar (fails if it "
+                              "overlaps another).", {"title": S, "date": S, "start": S, "duration_minutes": I},
+                              ["title", "date", "start"]),
+    # --- communicate / memory ---
+    "reply": ("communicate", w.t_reply, "Send a message to the owner (dashboard chat). Answer his questions with "
+              "it; outside a conversation use it sparingly.", {"text": S}, ["text"]),
+    "weekly_review": ("communicate", w.t_weekly_review, "Post the weekly review (markdown, concise): per active goal "
+                      "the progress vs last week, what is at risk and the single next step; then the plan for the "
+                      "week. Once a week.", {"text": S}, ["text"]),
+    "remember": ("communicate", w.t_remember, "Save a note in your long-term memory (owner preferences, plans "
+                 "across sessions).", {"text": S}, ["text"]),
+    "forget": ("communicate", w.t_forget, "Delete an obsolete memory entry.", {"memory_id": I}, ["memory_id"]),
+}
+
+
+def tool_spec(name, description, properties=None, required=None):
+    return {"type": "function", "function": {
+        "name": name, "description": description,
+        "parameters": {"type": "object", "properties": properties or {}, "required": required or []}}}
+
+
+FINISH = tool_spec("finish", "End the session with a one-sentence summary of what you did and why.",
+                   {"summary": S}, ["summary"])
+TOOLS = [tool_spec(name, desc, props, req) for name, (_, _, desc, props, req) in _CATALOGUE.items()] + [FINISH]
+HANDLERS = {name: spec[1] for name, spec in _CATALOGUE.items()}
+CATEGORY = {name: spec[0] for name, spec in _CATALOGUE.items()}
+# Writes count against the per-session/per-day limits and can be paused by owner feedback.
+WRITE_TOOLS = {name for name, cat in CATEGORY.items() if cat in ("propose", "act")}
+# Tools the owner can switch off from the dashboard (finish and reply are always available).
+TOGGLEABLE_TOOLS = [name for name in _CATALOGUE if name != "reply"]

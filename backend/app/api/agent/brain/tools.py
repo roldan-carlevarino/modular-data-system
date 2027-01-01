@@ -85,9 +85,29 @@ _CATALOGUE = {
     "create_task": ("act", w.t_create_task, "Add a one-off task to the owner's daily tasks.",
                     {"title": S, "date": S,
                      "part_of_day": {"type": "string", "enum": ["morning", "afternoon", "evening"]}}, ["title"]),
-    "create_calendar_event": ("act", w.t_create_calendar_event, "Add a time block to the calendar (fails if it "
-                              "overlaps another).", {"title": S, "date": S, "start": S, "duration_minutes": I},
+    "log_water": ("act", w.t_log_water, "Record today's water only when the owner reports drinking it. "
+                  "Use amount with the explicit quantity in ml, or goal when the owner says they reached the "
+                  "daily goal; goal adds only the amount still missing. Never guess a quantity.",
+                  {"mode": {"type": "string", "enum": ["amount", "goal"]}, "amount_ml": I}, ["mode"]),
+    "create_calendar_event": ("act", w.t_create_calendar_event, "Add a one-time event. Overlaps are allowed and "
+                              "returned in conflicts; tell the owner about them and suggest adjustments. "
+                              "conflict_count and conflicts_omitted indicate when not all are listed.",
+                              {"title": S, "date": S, "start": S, "duration_minutes": I},
                               ["title", "date", "start"]),
+    "create_recurring_event": ("act", w.t_create_recurring_event, "Create a recurring calendar series. Use only "
+                               "when the owner specifies the pattern; ask whether it ends if unclear. Set "
+                               "repeat_forever=true for an indefinite series, otherwise give end_date. "
+                               "Weekly weekdays use Monday=0 through Sunday=6. Overlaps are allowed; tell the owner "
+                               "about returned conflicts and offer to change either event. Only the stated initial "
+                               "window is checked for conflicts.",
+                               {"title": S, "start_date": S, "start": S, "duration_minutes": I,
+                                "frequency": {"type": "string", "enum": ["daily", "weekly", "monthly", "yearly"]},
+                                "interval": I, "weekdays": IDS, "repeat_forever": {"type": "boolean"}, "end_date": S},
+                               ["title", "start_date", "start", "duration_minutes", "frequency", "repeat_forever"]),
+    "reschedule_calendar_event": ("act", w.t_reschedule_calendar_event, "Move one existing event or one occurrence "
+                                  "only after the owner explicitly requests that specific change in chat. "
+                                  "Keep its duration; any overlaps are returned in conflicts.",
+                                  {"item_id": I, "date": S, "start": S}, ["item_id", "date", "start"]),
     # --- communicate / memory ---
     "reply": ("communicate", w.t_reply, "Send a message to the owner (dashboard chat). Answer his questions with "
               "it; outside a conversation use it sparingly.", {"text": S}, ["text"]),
@@ -146,7 +166,10 @@ UI_TEXT = {
     "link_concept_project": ("Link concepts to projects", "Connect Intel concepts with the projects they belong to."),
     "create_reminder": ("Reminders", "Show reminders on the dashboard and your watch."),
     "create_task": ("Tasks", "Add one-off tasks to your daily list."),
-    "create_calendar_event": ("Calendar blocks", "Schedule study or work blocks (never overlapping)."),
+    "log_water": ("Water intake", "Record an explicitly reported amount or completion of today's water goal."),
+    "create_calendar_event": ("Calendar blocks", "Schedule events and report overlapping events."),
+    "create_recurring_event": ("Recurring calendar events", "Schedule repeating events, including indefinite series."),
+    "reschedule_calendar_event": ("Reschedule events", "Move an event after your explicit request."),
     "weekly_review": ("Weekly review", "A per-goal summary every week."),
     "remember": ("Remember", "Keep long-term notes about your preferences and plans."),
     "forget": ("Forget", "Remove memory entries that are out of date."),

@@ -1,5 +1,7 @@
 """Undo any change the agent made (the owner's ↶ button)."""
 
+from datetime import datetime, time, timedelta
+
 import intel_cards
 from agent import goals
 from agent.actions import record_revision, set_finding
@@ -38,6 +40,61 @@ def undo_action(cur, action_id):
             cur.execute("DELETE FROM knowledge_blocks WHERE id = %s", (undo["block_id"],))
     elif kind in ("profile_update", "goal_create", "goal_update"):
         goals.undo(cur, undo)
+    elif kind == "water_add":
+        cur.execute("""SELECT 1 FROM water_log
+                       WHERE id = %s AND date = %s AND event = 'agent' AND water_increment = %s""",
+                    (undo["log_id"], undo["date"], undo["amount_ml"]))
+        if not cur.fetchone():
+            raise Conflict("The original water entry changed; undo it by hand")
+        cur.execute("SELECT water FROM water_day WHERE date = %s FOR UPDATE", (undo["date"],))
+        row = cur.fetchone()
+        if not row or row["water"] is None or row["water"] < undo["amount_ml"]:
+            raise Conflict("The water total changed; undo this entry by hand")
+        cur.execute("UPDATE water_day SET water = water - %s WHERE date = %s", (undo["amount_ml"], undo["date"]))
+        cur.execute("""INSERT INTO water_log (event, date, water_increment)
+                       VALUES ('agent_undo', %s, %s)""", (undo["date"], -undo["amount_ml"]))
+    elif kind == "calendar_recurrence_create":
+        from routers import calendar_recurrence
+
+        calendar_recurrence.lock(cur)
+        cur.execute("""SELECT title, start_date, end_date, start_minute, duration_minutes,
+                              frequency, interval_count, weekdays, active
+                       FROM calendar_recurrence WHERE id = %s FOR UPDATE""", (undo["recurrence_id"],))
+        series = cur.fetchone()
+        actual = ({key: value.isoformat() if hasattr(value, "isoformat") else value for key, value in series.items()}
+                  if series else None)
+        if actual != undo["series"]:
+            raise Conflict("The recurring event has changed; remove it by hand")
+        cur.execute("""SELECT ro.occurrence_date, ci.id, ci.title, ci.item_kind, ci.start_time, ci.end_time,
+                              ci.duration_minutes, ci.featured
+                       FROM calendar_recurrence_occurrence ro JOIN calendar_item ci ON ci.id = ro.item_id
+                       WHERE ro.recurrence_id = %s FOR UPDATE OF ci""", (undo["recurrence_id"],))
+        occurrences = cur.fetchall()
+        for item in occurrences:
+            start = datetime.combine(item["occurrence_date"], time.min) + timedelta(minutes=series["start_minute"])
+            if (item["title"] != series["title"] or item["item_kind"] != "note" or item["featured"] or
+                    item["start_time"] != start or item["end_time"] != start + timedelta(minutes=series["duration_minutes"])
+                    or item["duration_minutes"] != series["duration_minutes"]):
+                raise Conflict("An occurrence was edited; remove the recurring event by hand")
+        ids = [item["id"] for item in occurrences]
+        if ids:
+            cur.execute("DELETE FROM calendar_item WHERE id = ANY(%s)", (ids,))
+        cur.execute("DELETE FROM calendar_recurrence WHERE id = %s", (undo["recurrence_id"],))
+    elif kind == "calendar_move":
+        cur.execute("""SELECT title, item_kind, featured, calendar_slot_id, start_minute, start_time,
+                              end_time, duration_minutes FROM calendar_item WHERE id = %s FOR UPDATE""",
+                    (undo["item_id"],))
+        item = cur.fetchone()
+        if not item:
+            raise Conflict("The event no longer exists")
+        current = {key: value.isoformat() if isinstance(value, datetime) else value for key, value in item.items()}
+        if current != undo["after"]:
+            raise Conflict("The event was edited after the agent moved it; restore it by hand")
+        before = undo["before"]
+        cur.execute("""UPDATE calendar_item SET calendar_slot_id = %s, start_minute = %s, start_time = %s,
+                              end_time = %s, duration_minutes = %s WHERE id = %s""",
+                    (before["calendar_slot_id"], before["start_minute"], before["start_time"], before["end_time"],
+                     before["duration_minutes"], undo["item_id"]))
     elif kind in ("concept_create", "concept_move", "task_create", "calendar_create", "concept_project_link"):
         undo_brain_action(cur, undo)
     elif "reminder_id" in undo:
@@ -67,6 +124,15 @@ def undo_brain_action(cur, undo_data):
         cur.execute("DELETE FROM knowledge_concept_projects WHERE concept_id = %s AND project_id = %s",
                     (undo_data["concept_id"], undo_data["project_id"]))
     elif kind == "calendar_create":
+        if "after" in undo_data:
+            cur.execute("""SELECT title, item_kind, featured, calendar_slot_id, start_minute,
+                                  start_time, end_time, duration_minutes
+                           FROM calendar_item WHERE id = %s FOR UPDATE""", (undo_data["item_id"],))
+            item = cur.fetchone()
+            current = ({key: value.isoformat() if isinstance(value, datetime) else value
+                        for key, value in item.items()} if item else None)
+            if current != undo_data["after"]:
+                raise Conflict("The event was edited after the agent created it; remove it by hand")
         cur.execute("DELETE FROM calendar_item WHERE id = %s", (undo_data["item_id"],))
     else:
         return False

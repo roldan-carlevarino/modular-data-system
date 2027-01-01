@@ -298,11 +298,13 @@ def _run_session(force, trigger):
         tools = tools_for(cur)
         conn.commit()
         result = _tool_loop(conn, cur, session_id, messages, tools)
+        user_message = result.pop("user_message", None)
 
         if inbox and not ctx.get("replies"):
             # Never leave the owner without an answer.
-            fallback = result["summary"] or ("Sorry, something went wrong and I couldn't finish. Please try again."
-                                             if result["error"] else "Done.")
+            fallback = user_message or result["summary"] or (
+                "Sorry, something went wrong and I couldn't finish. Please try again."
+                if result["error"] else "Done.")
             cur.execute("INSERT INTO agent_message (role, text, status, session_id) VALUES ('agent', %s, 'sent', %s)",
                         (fallback, session_id))
         if inbox:
@@ -320,7 +322,7 @@ def _run_session(force, trigger):
 
 def _tool_loop(conn, cur, session_id, messages, tools):
     budget = {"writes": 0}
-    summary, steps, status, error = None, 0, "done", None
+    summary, steps, status, error, user_message = None, 0, "done", None, None
     deadline = time.monotonic() + SESSION_TIMEOUT.total_seconds()
     try:
         while steps < MAX_STEPS:
@@ -371,12 +373,14 @@ def _tool_loop(conn, cur, session_id, messages, tools):
     except llm.LLMError as e:
         conn.rollback()
         status, error = "failed", str(e)[:1000]
+        user_message = e.user_message
         log.warning("Session %s: %s", session_id, e)
     except Exception as e:
         conn.rollback()
         status, error = "failed", f"{type(e).__name__}: {e}"[:1000]
         log.exception("Session %s crashed", session_id)
-    return {"status": status, "steps": steps, "writes": budget["writes"], "summary": summary, "error": error}
+    return {"status": status, "steps": steps, "writes": budget["writes"], "summary": summary, "error": error,
+            "user_message": user_message}
 
 
 def maybe_react(now=None):

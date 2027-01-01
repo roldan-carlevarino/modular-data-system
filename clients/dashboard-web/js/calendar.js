@@ -203,9 +203,10 @@ async function loadActivities() {
 
 async function saveActivity(hour, data) {
   const slot = currentSlotsByHour[hour];
-  if (!slot?.slot_id) return;
+  const slotId = data.anchor_slot_id ?? slot?.slot_id;
+  if (!slotId) return;
 
-  const res = await fetch(`${CALENDAR_API_BASE}/calendar/slot/${slot.slot_id}/item`, {
+  const res = await fetch(`${CALENDAR_API_BASE}/calendar/slot/${slotId}/item`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -221,6 +222,15 @@ async function saveActivity(hour, data) {
   if (!res.ok) {
     throw new Error(await res.text());
   }
+  const result = await res.json();
+  notifyCalendarConflicts(result.conflicts);
+  return result;
+}
+
+function notifyCalendarConflicts(conflicts) {
+  if (!conflicts?.length) return;
+  const names = conflicts.map(item => item.title || 'Untitled event');
+  alert(`This event overlaps with: ${names.join(', ')}. Both events were kept.`);
 }
 
 async function swapActivities(fromHour, toHour) {
@@ -240,16 +250,18 @@ async function swapActivities(fromHour, toHour) {
   if (!res.ok) {
     throw new Error(await res.text());
   }
+  notifyCalendarConflicts((await res.json()).conflicts);
 }
 
-async function deleteActivity(hour, itemId) {
+async function deleteActivity(hour, item) {
   const slot = currentSlotsByHour[hour];
-  if (!slot?.slot_id) return;
+  const slotId = item.anchor_slot_id ?? slot?.slot_id;
+  if (!slotId) return;
 
-  const res = await fetch(`${CALENDAR_API_BASE}/calendar/slot/${slot.slot_id}/item`, {
+  const res = await fetch(`${CALENDAR_API_BASE}/calendar/slot/${slotId}/item`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ item_id: itemId, title: '' })
+    body: JSON.stringify({ item_id: item.id, title: '' })
   });
 
   if (!res.ok) {
@@ -261,40 +273,11 @@ async function addTaskToSlot(hour) {
   const slot = currentSlotsByHour[hour];
   if (!slot) return;
 
-  const items = (slot.items || []).slice().sort((a, b) => (a.start_minute ?? 0) - (b.start_minute ?? 0));
-  if (items.length >= 2) {
-    alert('Por ahora solo se permiten 2 tareas por slot');
-    return;
-  }
-
   const title = (prompt('Nueva tarea para este slot') || '').trim();
   if (!title) return;
 
   try {
-    if (items.length === 0) {
-      await saveActivity(hour, {
-        item_id: null,
-        title,
-        start_minute: 0,
-        duration_minutes: 60
-      });
-    } else {
-      const first = items[0];
-      await saveActivity(hour, {
-        item_id: first.id,
-        title: first.title,
-        item_kind: first.item_kind,
-        featured: first.featured,
-        start_minute: 0,
-        duration_minutes: 30
-      });
-      await saveActivity(hour, {
-        item_id: null,
-        title,
-        start_minute: 30,
-        duration_minutes: 30
-      });
-    }
+    await saveActivity(hour, { item_id: null, title, start_minute: 0, duration_minutes: 60 });
     await renderSchedule();
   } catch (err) {
     console.error('Error adding task to slot:', err);
@@ -305,92 +288,47 @@ async function adjustTaskDuration(hour, targetItemId) {
   const slot = currentSlotsByHour[hour];
   if (!slot) return;
 
-  const items = (slot.items || []).slice().sort((a, b) => (a.start_minute ?? 0) - (b.start_minute ?? 0));
-  if (items.length !== 2) {
-    alert('El ajuste rápido de minutos funciona cuando hay 2 tareas en el slot');
+  const item = (slot.items || []).find(entry => entry.id === targetItemId);
+  if (!item) return;
+  const input = prompt('Duration in minutes (1-1440)', String(item.duration_minutes ?? 60));
+  if (input === null) return;
+  const targetMinutes = Number(input);
+  if (!Number.isInteger(targetMinutes) || targetMinutes < 1 || targetMinutes > 1440) {
+    alert('Duration must be a whole number between 1 and 1440 minutes.');
     return;
   }
 
-  const first = items[0];
-  const second = items[1];
-  const targetIsFirst = first.id === targetItemId;
-  const defaultMinutes = targetIsFirst ? first.duration_minutes : second.duration_minutes;
-
-  const input = prompt('Minutos para esta tarea (1-59)', String(defaultMinutes || 30));
-  if (input === null) return;
-
-  const targetMinutes = Math.max(1, Math.min(59, Number(input) || 0));
-  if (!targetMinutes) return;
-
-  const newFirstDuration = targetIsFirst ? targetMinutes : (60 - targetMinutes);
-  const newSecondDuration = 60 - newFirstDuration;
-
   try {
-    const oldBoundary = Number(first.duration_minutes || 30);
-    const newBoundary = newFirstDuration;
-
-    if (newBoundary >= oldBoundary) {
-      await saveActivity(hour, {
-        item_id: second.id,
-        title: second.title,
-        item_kind: second.item_kind,
-        featured: second.featured,
-        start_minute: newBoundary,
-        duration_minutes: newSecondDuration
-      });
-      await saveActivity(hour, {
-        item_id: first.id,
-        title: first.title,
-        item_kind: first.item_kind,
-        featured: first.featured,
-        start_minute: 0,
-        duration_minutes: newFirstDuration
-      });
-    } else {
-      await saveActivity(hour, {
-        item_id: first.id,
-        title: first.title,
-        item_kind: first.item_kind,
-        featured: first.featured,
-        start_minute: 0,
-        duration_minutes: newFirstDuration
-      });
-      await saveActivity(hour, {
-        item_id: second.id,
-        title: second.title,
-        item_kind: second.item_kind,
-        featured: second.featured,
-        start_minute: newBoundary,
-        duration_minutes: newSecondDuration
-      });
-    }
-
+    await saveActivity(hour, { item_id: item.id, title: item.title, item_kind: item.item_kind,
+      anchor_slot_id: item.anchor_slot_id, featured: item.featured,
+      start_minute: item.anchor_start_minute ?? item.start_minute ?? 0, duration_minutes: targetMinutes });
     await renderSchedule();
   } catch (err) {
     console.error('Error adjusting task duration:', err);
-    alert('No se pudo ajustar el tiempo (posible solape)');
+    alert('Could not update the duration.');
   }
 }
 
-function makeTaskRow(hour, item, showAdd) {
+function makeTaskRow(hour, item, showAdd, overlaps = []) {
   const row = document.createElement('div');
   row.className = 'slot-task-row';
 
   const title = document.createElement('button');
   title.className = 'slot-task-title';
   title.type = 'button';
-  title.textContent = item.title || 'Task';
-  title.title = 'Renombrar tarea';
+  title.textContent = `${overlaps.length ? '⚠ ' : ''}${item.title || 'Task'}`;
+  title.title = overlaps.length ? `Overlaps with: ${overlaps.join(', ')}` : 'Renombrar tarea';
   title.addEventListener('click', async () => {
     const next = (prompt('Editar tarea', item.title || '') || '').trim();
     if (!next || next === item.title) return;
     try {
       await saveActivity(hour, {
         item_id: item.id,
+        anchor_slot_id: item.anchor_slot_id,
         title: next,
         item_kind: item.item_kind,
         featured: item.featured,
-        start_minute: item.start_minute ?? 0,
+        start_minute: item.anchor_start_minute ?? item.start_minute ?? 0,
         duration_minutes: item.duration_minutes ?? 60
       });
       await renderSchedule();
@@ -432,7 +370,7 @@ function makeTaskRow(hour, item, showAdd) {
   del.title = 'Eliminar tarea';
   del.addEventListener('click', async () => {
     try {
-      await deleteActivity(hour, item.id);
+      await deleteActivity(hour, item);
       await renderSchedule();
     } catch (err) {
       console.error('Error deleting task:', err);
@@ -449,7 +387,7 @@ function makeTaskRow(hour, item, showAdd) {
     addBtn.className = 'slot-add-btn';
     addBtn.type = 'button';
     addBtn.textContent = '+';
-    addBtn.title = 'Añadir segunda tarea';
+    addBtn.title = 'Añadir otra tarea';
     addBtn.addEventListener('click', () => addTaskToSlot(hour));
     row.appendChild(addBtn);
   }
@@ -478,9 +416,13 @@ async function renderSchedule() {
   if (renderSeq !== scheduleRenderSeq) return;
   currentSlotsByHour = slotsByHour;
   scheduleHours.innerHTML = '';
+  const allItems = [...new Map(Object.values(slotsByHour).flatMap(slot => slot.items)
+    .map(item => [item.id, item])).values()];
   
-  // Create hourly slots from 5 to 21
-  for (let hour = 5; hour <= 21; hour++) {
+  const occupiedHours = Object.values(slotsByHour).filter(slot => slot.items.length).map(slot => slot.hour);
+  const firstHour = Math.min(5, ...occupiedHours);
+  const lastHour = Math.max(21, ...occupiedHours);
+  for (let hour = firstHour; hour <= lastHour; hour++) {
     const hourSlot = document.createElement('div');
     hourSlot.classList.add('hour-slot');
     hourSlot.dataset.hour = hour;
@@ -497,8 +439,13 @@ async function renderSchedule() {
 
     items.forEach((item, idx) => {
       const isLast = idx === items.length - 1;
-      const showAdd = isLast && items.length < 2;
-      slotContent.appendChild(makeTaskRow(hour, item, showAdd));
+      const showAdd = isLast;
+      const start = Date.parse(item.start_time);
+      const end = Date.parse(item.end_time);
+      const overlaps = allItems.filter(other => other.id !== item.id &&
+        start < Date.parse(other.end_time) && end > Date.parse(other.start_time))
+        .map(other => other.title || 'Untitled event');
+      slotContent.appendChild(makeTaskRow(hour, item, showAdd, overlaps));
     });
 
     if (items.length === 0) {
@@ -541,7 +488,7 @@ async function renderSchedule() {
       slotContent.appendChild(emptyRow);
     }
 
-    const canDrag = items.length > 0;
+    const canDrag = items.length === 1 && (items[0].anchor_slot_id ?? slot.slot_id) === slot.slot_id;
     hourSlot.draggable = canDrag;
     if (canDrag) {
       hourSlot.classList.add('slot-draggable');
@@ -572,6 +519,10 @@ async function renderSchedule() {
       const targetHour = parseInt(hourSlot.dataset.hour);
       
       if (draggedHour !== null && draggedHour !== targetHour) {
+        if (items.length > 1 || items.some(item => item.anchor_slot_id != null && item.anchor_slot_id !== slot.slot_id)) {
+          alert('Dragging to an hour with multiple or continuing events is not supported.');
+          return;
+        }
         swapActivities(draggedHour, targetHour)
           .then(() => renderSchedule())
           .catch(err => console.error('Error swapping calendar activities:', err));
@@ -697,14 +648,18 @@ if (scheduleCreateEventBtn) {
         throw new Error(errText);
       }
 
+      notifyCalendarConflicts((await res.json()).conflicts);
       await refreshMonthCalendar();
       await renderSchedule();
     } catch (err) {
       console.error('Error creating event:', err);
-      alert('Could not create event. It may overlap with another event.');
+      alert('Could not create event.');
     }
   });
 }
 
 // Initial render
 refreshMonthCalendar().then(() => renderSchedule());
+document.getElementById('tab2')?.addEventListener('change', (event) => {
+  if (event.target.checked) refreshMonthCalendar().then(() => renderSchedule());
+});

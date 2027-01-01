@@ -42,14 +42,33 @@ loop — up to `AGENT_MAX_STEPS` (20) tool calls — until it calls `finish`:
 | `search_notes`, `read_concept`, `read_block`, `concept_tree` | `patch_block` — **proposes** an exact small edit (find/replace once, can't remove > 20 %) |
 | `list_issues` (detector findings) | `request_writing` — complete / rewrite (→ **proposal**) / create (direct), written by the Mac with the model's instructions |
 | `review_stats` (due, retention, weakest concepts) | `create_concept`; `move_concept` (→ **proposal**) |
-| `schedule` (calendar + tasks), `focus_stats` (pomodoro per project), `projects` | `create_reminder` (max 5 open), `create_task`, `create_calendar_event` (no overlaps) |
+| `schedule` (calendar + tasks), `focus_stats` (pomodoro per project), `projects` | `create_reminder` (max 5 open), `create_task`, `create_calendar_event`, `create_recurring_event`, `reschedule_calendar_event` |
 | `library` (search/status), `read_library_item` (summary, your notes, highlights) | `link_concept_project` (metadata only) |
 | `search_sources` (Knowledge Engine chunks, to ground what it writes) | `remember` / `forget` (its long-term memory, max 40 entries) |
-| `welfare_today`, `health` (gym, water, weight, sleep/stress, menu) | `reply` (chat) |
+| `welfare_today`, `health` (gym, water, weight, sleep/stress, menu) | `log_water`, `reply` (chat) |
 | `math_stats` (trend + weakest operations), `careers` (applications, deadlines, top opportunities + gaps, skills), `news` (RSS) | |
 
 Module reads degrade gracefully: if a module's tables don't exist in a deployment, the tool returns
 `unavailable` instead of failing the session.
+
+### Water and calendar
+
+- When you state a quantity of water, the agent can add that amount; when you explicitly say you
+  reached the daily goal, it can record the difference up to the configured goal. It must ask if the
+  amount or intent is unclear. Undo adds a compensating log entry rather than removing later entries.
+  The water panel and welfare index refresh when you open Healthcare.
+- Calendar events may overlap; both are kept and conflicts are reported. Events can last up to 24
+  hours. Moving an existing event is restricted to chat sessions, with the prompt requiring your
+  explicit request; this is not a separate server-enforced confirmation dialog.
+- Recurring events support daily, weekly (one or more weekdays), monthly and yearly frequencies,
+  intervals and an end date or no end date. Monthly/yearly dates that do not exist in a month/year
+  (such as February 31 or February 29 in a non-leap year) are skipped. Occurrences are generated
+  when calendar or schedule views request their dates; deleting or moving one affects only that
+  occurrence. Undoing the original series removes its generated occurrences unless one was edited,
+  in which case undo is refused. There is currently no separate interface to edit an entire series.
+- At creation, conflicts are checked only for occurrences starting within the first 14 days. The
+  result identifies the last checked date; it does not guarantee later dates are conflict-free.
+  `/calendar/upcoming` accepts at most 3660 days to bound materialization.
 
 ### Proposals
 
@@ -204,7 +223,9 @@ Request bodies are validated with Pydantic (422 on schema errors); domain errors
   (8) minutes.
 - **LLM client**: timeout `AGENT_LLM_TIMEOUT_SEC` (60), up to `AGENT_LLM_MAX_RETRIES` (3) retries
   with exponential backoff honouring `Retry-After` on rate limits, timeouts, connection and 5xx
-  errors; 4xx errors are not retried. If the model is unreachable the owner still gets an answer.
+  errors. A confirmed `insufficient_quota` response is not retried; other 4xx errors are not
+  retried except HTTP 429. Quota and rate-limit failures are explained in chat and Activity. API
+  billing and credits are separate from the agent's own daily budget.
 - **Cost and budget**: every call's tokens (incl. cached) and cost are stored in `agent_llm_usage`
   (prices per model in `agent/config.py`, overridable with `AGENT_LLM_PRICE_IN/CACHED/OUT`). When
   today's spend reaches `AGENT_DAILY_BUDGET_USD` (default 5) the agent pauses until midnight: no

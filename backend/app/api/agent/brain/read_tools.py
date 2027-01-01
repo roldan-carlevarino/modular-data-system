@@ -114,8 +114,12 @@ def t_review_stats(cur):
 
 
 def t_schedule(cur, days=3):
+    from routers import calendar_recurrence
+
     days = max(1, min(int(days or 3), 14))
     start = local_now().replace(tzinfo=None)
+    calendar_recurrence.materialize_range(cur.connection.cursor(), start.date() - timedelta(days=1),
+                                          (start + timedelta(days=days)).date())
     events = fetch_all(cur, """
         SELECT ci.id, ci.title, ci.item_kind,
                COALESCE(ci.start_time, cs.start_time + make_interval(mins => COALESCE(ci.start_minute, 0))) AS start,

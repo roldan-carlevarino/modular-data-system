@@ -321,6 +321,8 @@ def _schedule_summary(cur, since, period_days):
     horizon_days = min(period_days, 30)
     win_start = local_now().replace(tzinfo=None)
     win_end = win_start + timedelta(days=horizon_days)
+    from routers import calendar_recurrence
+    calendar_recurrence.materialize_range(cur, win_start.date() - timedelta(days=1), win_end.date())
     cur.execute(
         """
         SELECT
@@ -807,6 +809,8 @@ def _build_summary(domain, period_days):
     try:
         cur = conn.cursor()
         summary, data = _DISPATCH[domain](cur, since, period_days)
+        if domain == "schedule":
+            conn.commit()
         cur.close()
         return {
             "domain": domain,

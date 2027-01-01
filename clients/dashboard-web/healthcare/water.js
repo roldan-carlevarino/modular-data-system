@@ -61,4 +61,10 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   loadWaterToday();
+  const healthcareTab = document.getElementById("tab6");
+  healthcareTab?.addEventListener("change", () => {
+    if (!healthcareTab.checked) return;
+    loadWaterToday();
+    window.healthIndex?.refresh();
+  });
 });

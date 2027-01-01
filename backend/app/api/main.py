@@ -28,6 +28,7 @@ from routers.gym import router as gym_router
 from routers.projects import router as projects_router
 from routers.media import router as media_router
 from routers.calendar import router as calendar_router
+from routers import calendar_recurrence
 from routers.calendar_template import router as calendar_template_router
 from routers.water import router as water_router
 from routers.weight import router as weight_router
@@ -66,6 +67,7 @@ def _run_migrations():
                 created_at TIMESTAMP NOT NULL DEFAULT NOW()
             )
         """)
+        calendar_recurrence.migrate(cur)
 
         # ---- Library (mini-Zotero): papers, books, competitions, websites ----
         cur.execute("""

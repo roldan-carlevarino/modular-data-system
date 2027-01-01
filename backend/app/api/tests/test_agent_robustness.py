@@ -55,6 +55,60 @@ class LLMClientTests(unittest.TestCase):
                 brain_llm.chat([], [])
         self.assertEqual(client.chat.completions.create.call_count, 1)
 
+    def test_quota_exhaustion_is_not_retried_and_has_actionable_error(self):
+        import httpx
+        import openai
+        request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+        quota_error = openai.RateLimitError(
+            "quota exhausted", response=httpx.Response(429, request=request), body={"code": "insufficient_quota"})
+        client = MagicMock()
+        client.chat.completions.create.side_effect = quota_error
+        with patch.object(brain_llm, "_get_client", return_value=client), patch.object(brain_llm.time, "sleep") as sleep:
+            with self.assertRaises(brain_llm.LLMError) as raised:
+                brain_llm.chat([], [])
+        self.assertEqual(client.chat.completions.create.call_count, 1)
+        sleep.assert_not_called()
+        self.assertIn("billing", str(raised.exception).lower())
+        self.assertIn("billing", raised.exception.user_message.lower())
+
+    def test_unknown_429_is_retried_and_explains_both_possible_causes(self):
+        import httpx
+        import openai
+        request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+        error = openai.RateLimitError("limited", response=httpx.Response(429, request=request), body=None)
+        client = MagicMock()
+        client.chat.completions.create.side_effect = error
+        with patch.object(brain_llm, "_get_client", return_value=client), patch.object(brain_llm.time, "sleep"):
+            with self.assertRaises(brain_llm.LLMError) as raised:
+                brain_llm.chat([], [])
+        self.assertEqual(client.chat.completions.create.call_count, agent_config.LLM_MAX_RETRIES + 1)
+        self.assertIn("rate", raised.exception.user_message.lower())
+        self.assertIn("billing", raised.exception.user_message.lower())
+
+    def test_chat_receives_safe_error_from_failed_model_call(self):
+        conn, cur = MagicMock(), MagicMock()
+        cur.fetchone.return_value = {"id": 42}
+        inbox = [{"id": 1, "text": "Hello", "channel": "dashboard"}]
+        error = brain_llm.LLMError("diagnostic detail", user_message="Check OpenAI billing.")
+        with (patch.object(brain_session, "connect", return_value=conn),
+              patch.object(brain_session, "dict_cursor", return_value=cur),
+              patch.object(brain_llm, "budget_left", return_value=1),
+              patch.object(brain_session, "state_fingerprint", return_value="fingerprint"),
+              patch.object(brain_session, "_claim_inputs", return_value=([], inbox)),
+              patch.object(brain_session, "system_prompt", return_value="system"),
+              patch.object(brain_session, "situation", return_value={}),
+              patch.object(brain_session, "tools_for", return_value=[]),
+              patch.object(brain_llm, "complete", side_effect=error)):
+            try:
+                result = brain_session._run_session(force=True, trigger="chat")
+            finally:
+                brain_session.ctx.clear()
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error"], "diagnostic detail")
+        messages = [c.args[1] for c in cur.execute.call_args_list
+                    if "INSERT INTO agent_message" in c.args[0]]
+        self.assertEqual(messages, [("Check OpenAI billing.", 42)])
+
     def test_cost_uses_model_prices_and_cached_tokens(self):
         usage = {"prompt_tokens": 1_000_000, "cached_tokens": 400_000, "completion_tokens": 100_000}
         # gpt-4.1-mini: 0.6M fresh * 0.40 + 0.4M cached * 0.10 + 0.1M out * 1.60
@@ -154,6 +208,15 @@ class AgentRuntimeTests(AgentDBTestCase):
         self.assertIn("unavailable", res["error"])
         reply = self.sql("SELECT text FROM agent_message WHERE role = 'agent' ORDER BY id DESC LIMIT 1")[0][0]
         self.assertIn("try again", reply)
+
+    def test_quota_error_is_explained_in_chat(self):
+        self.sql("INSERT INTO agent_message (role, text) VALUES ('owner', 'Hello')")
+        error = brain_llm.LLMError("OpenAI quota exhausted", user_message="Check OpenAI billing.")
+        with patch.object(brain_llm, "chat", side_effect=error):
+            res = brain_session.run_session(trigger="chat")
+        self.assertEqual(res["status"], "failed")
+        reply = self.sql("SELECT text FROM agent_message WHERE role = 'agent' ORDER BY id DESC LIMIT 1")[0][0]
+        self.assertEqual(reply, "Check OpenAI billing.")
 
     def test_activity_pagination_and_session_detail(self):
         c = self.c

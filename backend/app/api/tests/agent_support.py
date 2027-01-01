@@ -37,7 +37,7 @@ class AgentDBTestCase(unittest.TestCase):
         from fastapi.testclient import TestClient
         from tests.test_intel_review import BASE_SCHEMA
 
-        from routers import intel, intel_review
+        from routers import calendar, calendar_recurrence, insights, intel, intel_review
 
         real_connect = psycopg2.connect
         url = os.environ["TEST_DATABASE_URL"]
@@ -45,7 +45,8 @@ class AgentDBTestCase(unittest.TestCase):
         cls._patch.start()
         conn = real_connect(url)
         cur = conn.cursor()
-        cur.execute("""DROP TABLE IF EXISTS agent_llm_usage, agent_goal_snapshot, agent_goal, agent_profile, agent_proposal, agent_event, agent_message, agent_settings, agent_guidelines_history,
+        cur.execute("""DROP TABLE IF EXISTS calendar_recurrence_occurrence, calendar_recurrence, calendar_weekly_template,
+                       agent_llm_usage, agent_goal_snapshot, agent_goal, agent_profile, agent_proposal, agent_event, agent_message, agent_settings, agent_guidelines_history,
                        agent_session_step, agent_session, agent_memory, agent_task,
                        agent_reminder, agent_action, agent_finding, knowledge_block_revision, knowledge_card_gen,
                        knowledge_worker_heartbeat, pomodoro_focus_log, task_occurrences, task,
@@ -59,13 +60,17 @@ class AgentDBTestCase(unittest.TestCase):
             CREATE TABLE calendar_item (id SERIAL PRIMARY KEY, calendar_slot_id INT, item_kind TEXT, item_ref_id INT,
                 title TEXT, position INT, duration_minutes INT, start_minute INT, start_time TIMESTAMP,
                 end_time TIMESTAMP, featured BOOLEAN DEFAULT FALSE);
+            CREATE TABLE calendar_weekly_template (id SERIAL PRIMARY KEY, day_of_week INT NOT NULL,
+                start_hour INT NOT NULL, start_minute INT NOT NULL DEFAULT 0, duration_minutes INT NOT NULL DEFAULT 60,
+                title TEXT NOT NULL, item_kind TEXT NOT NULL DEFAULT 'note', active BOOLEAN NOT NULL DEFAULT TRUE);
         """)
+        calendar_recurrence.migrate(cur)
         conn.commit()
         conn.close()
         intel_review.migrate()
         agent_schema.migrate()
         app = FastAPI()
-        for r in (intel.router, intel_review.router, agent_api.router):
+        for r in (intel.router, intel_review.router, calendar.router, insights.router, agent_api.router):
             app.include_router(r)
         cls.c = TestClient(app)
         cls.db = real_connect(url)

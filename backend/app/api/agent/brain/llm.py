@@ -20,6 +20,10 @@ log = logging.getLogger("agent.llm")
 class LLMError(Exception):
     """The model could not be reached (after retries) or rejected the request."""
 
+    def __init__(self, message, *, user_message=None):
+        super().__init__(message)
+        self.user_message = user_message
+
 
 class BudgetExceeded(LLMError):
     """Today's AI budget is spent; the agent pauses until tomorrow."""
@@ -61,7 +65,15 @@ def chat(messages, tools):
                 model=LLM_MODEL, messages=messages, tools=tools, tool_choice="auto", temperature=0.2)
             break
         except retryable as e:
+            if isinstance(e, openai.RateLimitError) and e.code == "insufficient_quota":
+                message = ("OpenAI API quota exhausted. Check the API project's billing and credits, "
+                           "then try again.")
+                raise LLMError(message, user_message=message) from e
             if attempt == LLM_MAX_RETRIES:
+                if isinstance(e, openai.RateLimitError):
+                    message = ("OpenAI returned HTTP 429. Check the API project's rate limits and billing, "
+                               "then try again.")
+                    raise LLMError(message, user_message=message) from e
                 raise LLMError(f"OpenAI unavailable after {attempt + 1} attempts: {type(e).__name__}") from e
             delay = _retry_delay(attempt, e)
             log.warning("OpenAI %s (attempt %d/%d), retrying in %.1fs", type(e).__name__, attempt + 1,

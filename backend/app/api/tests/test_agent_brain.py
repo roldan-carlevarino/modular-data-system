@@ -1,7 +1,8 @@
 import json
 import os
 import unittest
-from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta
 from unittest.mock import patch
 
 from psycopg2.extras import RealDictCursor
@@ -14,6 +15,265 @@ from agent.brain import llm as brain_llm
 from agent.brain import prompt as brain_prompt
 from agent.brain import session as brain_session
 from routers.tz import local_today
+
+
+class RecurrenceRuleTests(unittest.TestCase):
+    def test_calendar_patterns_and_missing_dates(self):
+        from routers.calendar_recurrence import occurs_on
+
+        self.assertTrue(occurs_on(date(2027, 1, 1), None, "daily", 2, [], date(2027, 1, 5)))
+        self.assertFalse(occurs_on(date(2027, 1, 1), None, "daily", 2, [], date(2027, 1, 4)))
+        self.assertTrue(occurs_on(date(2027, 1, 4), None, "weekly", 2, [0, 2], date(2027, 1, 20)))
+        self.assertFalse(occurs_on(date(2027, 1, 4), None, "weekly", 2, [0, 2], date(2027, 1, 13)))
+        self.assertFalse(occurs_on(date(2027, 1, 31), None, "monthly", 1, [], date(2027, 2, 28)))
+        self.assertTrue(occurs_on(date(2027, 1, 31), None, "monthly", 1, [], date(2027, 3, 31)))
+        self.assertFalse(occurs_on(date(2024, 2, 29), None, "yearly", 1, [], date(2027, 2, 28)))
+        self.assertTrue(occurs_on(date(2024, 2, 29), None, "yearly", 1, [], date(2028, 2, 29)))
+        self.assertFalse(occurs_on(date(2027, 1, 1), date(2027, 1, 4), "daily", 1, [], date(2027, 1, 5)))
+
+
+@unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "set TEST_DATABASE_URL to run against Postgres")
+class AgentCalendarAndWaterTests(AgentDBTestCase):
+    def test_log_water_amount_goal_and_undo(self):
+        from routers.water import _ensure_water_tables
+
+        cur = self.db.cursor()
+        _ensure_water_tables(cur)
+        self.db.commit()
+        today = local_today()
+        self.sql("DELETE FROM water_log WHERE date = %s", today)
+        self.sql("DELETE FROM water_day WHERE date = %s", today)
+        llm = ScriptedLLM([
+            {"content": None, "tool_calls": [
+                call("log_water", mode="amount", amount_ml=500),
+                call("log_water", mode="goal"),
+                call("log_water", mode="goal"),
+                call("log_water", mode="amount", amount_ml=0),
+            ]},
+            {"content": None, "tool_calls": [call("finish", summary="Water recorded.")]},
+        ])
+        with patch.object(brain_llm, "chat", llm):
+            res = brain_session.run_session(force=True)
+        self.assertEqual(res["status"], "done")
+        self.assertEqual(self.sql("SELECT water FROM water_day WHERE date = %s", today)[0][0], 2500)
+        self.assertEqual(self.sql("SELECT water_increment FROM water_log WHERE date = %s ORDER BY id", today),
+                         [(500,), (2000,)])
+        actions = self.sql("SELECT id FROM agent_action WHERE kind = 'log_water' ORDER BY id")
+        self.assertEqual(len(actions), 2)
+
+        # A later manual drink must survive undoing the agent's goal adjustment.
+        self.sql("UPDATE water_day SET water = water + 300 WHERE date = %s", today)
+        self.sql("INSERT INTO water_log (event, date, water_increment) VALUES ('manual', %s, 300)", today)
+        self.ok(self.c.post(f"/agent/actions/{actions[-1][0]}/undo"))
+        self.assertEqual(self.sql("SELECT water FROM water_day WHERE date = %s", today)[0][0], 800)
+        self.assertEqual(self.sql("SELECT water_increment FROM water_log WHERE date = %s ORDER BY id", today),
+                         [(500,), (2000,), (300,), (-2000,)])
+
+    def test_calendar_event_keeps_requested_duration(self):
+        tomorrow = local_today() + timedelta(days=1)
+        llm = ScriptedLLM([
+            {"content": None, "tool_calls": [call("create_calendar_event", title="Work", date=tomorrow.isoformat(),
+                                                start="09:00", duration_minutes=480)]},
+            {"content": None, "tool_calls": [call("finish", summary="Work scheduled.")]},
+        ])
+        with patch.object(brain_llm, "chat", llm):
+            res = brain_session.run_session(force=True)
+        self.assertEqual(res["status"], "done")
+        result = json.loads(self.sql("""SELECT result FROM agent_session_step
+                                         WHERE session_id = %s AND tool = 'create_calendar_event'""",
+                                      res["session_id"])[0][0])
+        self.assertTrue(result["ok"])
+        row = self.sql("""SELECT duration_minutes, start_time, end_time FROM calendar_item
+                          WHERE title = %s AND start_time::date = %s""", "🤖 Work", tomorrow)[-1]
+        self.assertEqual(row[0], 480)
+        self.assertEqual(row[2] - row[1], timedelta(hours=8))
+
+    def test_calendar_recurrence_survives_future_views_and_single_deletion(self):
+        tomorrow = local_today() + timedelta(days=1)
+        far_future = tomorrow + timedelta(weeks=60)
+        llm = ScriptedLLM([
+            {"content": None, "tool_calls": [
+                call("create_calendar_event", title="Existing", date=tomorrow.isoformat(),
+                     start="10:00", duration_minutes=60),
+                call("create_recurring_event", title="Work", start_date=tomorrow.isoformat(), start="09:00",
+                     duration_minutes=480, frequency="weekly", interval=1, weekdays=[tomorrow.weekday()],
+                     repeat_forever=True),
+            ]},
+            {"content": None, "tool_calls": [call("finish", summary="Scheduled work.")]},
+        ])
+        with patch.object(brain_llm, "chat", llm):
+            res = brain_session.run_session(force=True)
+        self.assertEqual(res["status"], "done")
+        result = json.loads(self.sql("""SELECT result FROM agent_session_step
+                                         WHERE session_id = %s AND tool = 'create_recurring_event'""",
+                                      res["session_id"])[0][0])
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["conflicts"])
+        day = self.ok(self.c.get("/calendar/day", params={"day": far_future.isoformat()}))
+        items = [item for slot in day["slots"] for item in slot["items"] if item["title"] == "🤖 Work"]
+        self.assertTrue(items)
+        event = items[0]
+        start_hour = int(event["start_time"][11:13])
+        slot = next(s for s in day["slots"] if s["hour"] == start_hour)
+        self.ok(self.c.post(f"/calendar/slot/{slot['slot_id']}/item",
+                            json={"item_id": event["id"], "title": ""}))
+        again = self.ok(self.c.get("/calendar/day", params={"day": far_future.isoformat()}))
+        self.assertNotIn(event["id"], [item["id"] for s in again["slots"] for item in s["items"]])
+        next_week = self.ok(self.c.get("/calendar/day", params={"day": (far_future + timedelta(weeks=1)).isoformat()}))
+        self.assertTrue(any(item["title"] == "🤖 Work" for s in next_week["slots"] for item in s["items"]))
+
+    def test_move_conflicting_event_only_after_request_and_undo(self):
+        tomorrow = local_today() + timedelta(days=1)
+        day = self.ok(self.c.get("/calendar/day", params={"day": tomorrow.isoformat()}))
+        slot = next(s for s in day["slots"] if s["hour"] == 10)
+        event = self.ok(self.c.post(f"/calendar/slot/{slot['slot_id']}/item",
+                                   json={"title": "Appointment", "start_minute": 0, "duration_minutes": 60}))
+        item_id = event["item_id"]
+        action = call("reschedule_calendar_event", item_id=item_id, date=tomorrow.isoformat(), start="11:00")
+        with patch.object(brain_llm, "chat", ScriptedLLM([{"content": None, "tool_calls": [action]}])):
+            unprompted = brain_session.run_session(force=True)
+        result = json.loads(self.sql("""SELECT result FROM agent_session_step WHERE session_id = %s
+                                     AND tool = 'reschedule_calendar_event'""", unprompted["session_id"])[0][0])
+        self.assertIn("owner", result["error"])
+        self.sql("INSERT INTO agent_message (role, text) VALUES ('owner', 'Move my appointment to 11:00')")
+        with patch.object(brain_llm, "chat", ScriptedLLM([{"content": None, "tool_calls": [action]}])):
+            prompted = brain_session.run_session(trigger="chat")
+        result = json.loads(self.sql("""SELECT result FROM agent_session_step WHERE session_id = %s
+                                     AND tool = 'reschedule_calendar_event'""", prompted["session_id"])[0][0])
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.sql("SELECT EXTRACT(HOUR FROM start_time) FROM calendar_item WHERE id = %s", item_id)[0][0], 11)
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"))
+        self.assertEqual(self.sql("SELECT EXTRACT(HOUR FROM start_time) FROM calendar_item WHERE id = %s", item_id)[0][0], 10)
+
+    def test_overlapping_manual_events_keep_both(self):
+        tomorrow = local_today() + timedelta(days=2)
+        day = self.ok(self.c.get("/calendar/day", params={"day": tomorrow.isoformat()}))
+        slot = next(s for s in day["slots"] if s["hour"] == 10)
+        path = f"/calendar/slot/{slot['slot_id']}/item"
+        first = self.ok(self.c.post(path, json={"title": "First", "start_minute": 30, "duration_minutes": 120}))
+        second = self.ok(self.c.post(path, json={"title": "Second", "start_minute": 30, "duration_minutes": 60}))
+        self.assertIn(first["item_id"], [c["id"] for c in second["conflicts"]])
+        day = self.ok(self.c.get("/calendar/day", params={"day": tomorrow.isoformat()}))
+        slot = next(s for s in day["slots"] if s["hour"] == 10)
+        self.assertTrue({first["item_id"], second["item_id"]}.issubset({i["id"] for i in slot["items"]}))
+        continuation = next(s for s in day["slots"] if s["hour"] == 11)
+        item = next(i for i in continuation["items"] if i["id"] == first["item_id"])
+        self.assertEqual((item["anchor_slot_id"], item["anchor_start_minute"]), (slot["slot_id"], 30))
+        self.ok(self.c.post(f"/calendar/slot/{item['anchor_slot_id']}/item",
+                            json={"item_id": item["id"], "title": "Renamed",
+                                  "start_minute": item["anchor_start_minute"], "duration_minutes": 120}))
+        self.assertEqual(self.sql("SELECT EXTRACT(MINUTE FROM start_time) FROM calendar_item WHERE id = %s",
+                                  item["id"])[0][0], 30)
+
+    def test_created_event_undo_preserves_later_edits(self):
+        tomorrow = local_today() + timedelta(days=4)
+        llm = ScriptedLLM([{"content": None, "tool_calls": [
+            call("create_calendar_event", title="Work", date=tomorrow.isoformat(),
+                 start="09:00", duration_minutes=480),
+        ]}])
+        with patch.object(brain_llm, "chat", llm):
+            res = brain_session.run_session(force=True)
+        result = json.loads(self.sql("""SELECT result FROM agent_session_step WHERE session_id = %s
+                                     AND tool = 'create_calendar_event'""", res["session_id"])[0][0])
+        self.sql("UPDATE calendar_item SET title = 'Changed' WHERE id = %s", result["item_id"])
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"), 409)
+        self.assertEqual(self.sql("SELECT title FROM calendar_item WHERE id = %s", result["item_id"])[0][0], "Changed")
+
+    def test_many_conflicts_keep_the_result_parseable_and_report_omissions(self):
+        tomorrow = local_today() + timedelta(days=19)
+        day = self.ok(self.c.get("/calendar/day", params={"day": tomorrow.isoformat()}))
+        slot = next(s for s in day["slots"] if s["hour"] == 4)
+        self.sql("""INSERT INTO calendar_item
+                    (calendar_slot_id, item_kind, title, position, duration_minutes, start_minute,
+                     start_time, end_time, featured)
+                    SELECT %s, 'note', repeat('x', 500), n, 60, 0,
+                           %s::date + time '04:00', %s::date + time '05:00', FALSE
+                    FROM generate_series(1, 25) n""", slot["slot_id"], tomorrow, tomorrow)
+        llm = ScriptedLLM([{"content": None, "tool_calls": [
+            call("create_calendar_event", title="New", date=tomorrow.isoformat(),
+                 start="04:00", duration_minutes=60),
+        ]}])
+        with patch.object(brain_llm, "chat", llm):
+            res = brain_session.run_session(force=True)
+        result = json.loads(self.sql("""SELECT result FROM agent_session_step WHERE session_id = %s
+                                     AND tool = 'create_calendar_event'""", res["session_id"])[0][0])
+        self.assertEqual(result["conflict_count"], 25)
+        self.assertEqual(result["conflicts_omitted"], 13)
+
+    def test_series_checks_weekly_templates_and_materializes_concurrently(self):
+        from routers import calendar_recurrence
+        import psycopg2
+
+        start = local_today() + timedelta(days=9)
+        self.sql("""INSERT INTO calendar_weekly_template
+                    (day_of_week, start_hour, start_minute, duration_minutes, title, item_kind)
+                    VALUES (%s, 12, 0, 60, 'Template', 'note')""", start.weekday())
+        llm = ScriptedLLM([{"content": None, "tool_calls": [
+            call("create_recurring_event", title="Overlap", start_date=start.isoformat(), start="12:00",
+                 duration_minutes=60, frequency="weekly", weekdays=[start.weekday()], repeat_forever=True),
+        ]}])
+        with patch.object(brain_llm, "chat", llm):
+            res = brain_session.run_session(force=True)
+        result = json.loads(self.sql("""SELECT result FROM agent_session_step WHERE session_id = %s
+                                     AND tool = 'create_recurring_event'""", res["session_id"])[0][0])
+        self.assertTrue(any(c["title"] == "Template" for c in result["conflicts"]))
+        future = start + timedelta(weeks=60)
+
+        def materialize():
+            conn = psycopg2.connect()
+            try:
+                calendar_recurrence.materialize_day(conn.cursor(), future)
+                conn.commit()
+            finally:
+                conn.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda _: materialize(), range(2)))
+        self.assertEqual(self.sql("""SELECT COUNT(*) FROM calendar_recurrence_occurrence
+                                     WHERE recurrence_id = %s AND occurrence_date = %s""",
+                                  result["recurrence_id"], future)[0][0], 1)
+        self.sql("UPDATE calendar_weekly_template SET active = FALSE WHERE title = 'Template'")
+
+    def test_insights_materializes_recurring_events_in_its_window(self):
+        start = local_today() + timedelta(days=1)
+        llm = ScriptedLLM([{"content": None, "tool_calls": [
+            call("create_recurring_event", title="FutureInsight", start_date=start.isoformat(), start="12:00",
+                 duration_minutes=60, frequency="daily", repeat_forever=True),
+        ]}])
+        with patch.object(brain_llm, "chat", llm):
+            res = brain_session.run_session(force=True)
+        result = json.loads(self.sql("""SELECT result FROM agent_session_step WHERE session_id = %s
+                                     AND tool = 'create_recurring_event'""", res["session_id"])[0][0])
+        before = local_today() + timedelta(days=29)
+        self.assertFalse(self.sql("""SELECT 1 FROM calendar_recurrence_occurrence
+                                     WHERE recurrence_id = %s AND occurrence_date = %s""",
+                                  result["recurrence_id"], before))
+        self.ok(self.c.get("/insights/summary", params={"domain": "schedule", "period_days": 30}))
+        self.assertTrue(self.sql("""SELECT 1 FROM calendar_recurrence_occurrence
+                                    WHERE recurrence_id = %s AND occurrence_date = %s""",
+                                 result["recurrence_id"], before))
+
+    def test_undo_series_refuses_to_delete_an_edited_occurrence(self):
+        tomorrow = local_today() + timedelta(days=3)
+        llm = ScriptedLLM([{"content": None, "tool_calls": [
+            call("create_recurring_event", title="Study", start_date=tomorrow.isoformat(), start="08:00",
+                 duration_minutes=60, frequency="daily", repeat_forever=True),
+        ]}])
+        with patch.object(brain_llm, "chat", llm):
+            res = brain_session.run_session(force=True)
+        result = json.loads(self.sql("""SELECT result FROM agent_session_step WHERE session_id = %s
+                                     AND tool = 'create_recurring_event'""", res["session_id"])[0][0])
+        self.assertTrue(result["ok"])
+        rid, action_id = result["recurrence_id"], result["action_id"]
+        item_id = self.sql("""SELECT item_id FROM calendar_recurrence_occurrence
+                              WHERE recurrence_id = %s ORDER BY occurrence_date LIMIT 1""", rid)[0][0]
+        self.sql("UPDATE calendar_item SET title = 'Edited' WHERE id = %s", item_id)
+        self.ok(self.c.post(f"/agent/actions/{action_id}/undo"), 409)
+        self.assertEqual(self.sql("SELECT title FROM calendar_item WHERE id = %s", item_id)[0][0], "Edited")
+        self.sql("UPDATE calendar_item SET title = '🤖 Study' WHERE id = %s", item_id)
+        self.ok(self.c.post(f"/agent/actions/{action_id}/undo"))
+        self.assertFalse(self.sql("SELECT id FROM calendar_recurrence WHERE id = %s", rid))
+        self.assertFalse(self.sql("SELECT id FROM calendar_item WHERE id = %s", item_id))
 
 
 @unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "set TEST_DATABASE_URL to run against Postgres")
@@ -52,7 +312,7 @@ class AgentBrainTests(AgentDBTestCase):
         with patch.object(brain_llm, "chat", llm):
             res = brain_session.run_session()
         self.assertEqual(res["status"], "done", res)
-        self.assertEqual(res["writes"], 4)
+        self.assertEqual(res["writes"], 5)
         self.assertEqual(res["summary"], "Queued a completion and planned a review of Bayes.")
         first = llm.seen[0]
         self.assertIn("autonomous assistant", first[0]["content"])
@@ -62,7 +322,10 @@ class AgentBrainTests(AgentDBTestCase):
         errors = {r[0]: r[1] for r in self.sql("""SELECT tool, result FROM agent_session_step
                                                    WHERE session_id = %s AND result LIKE '{"error"%%'""",
                                                 res["session_id"])}
-        self.assertIn("overlaps", errors["create_calendar_event"])
+        overlap = json.loads(self.sql("""SELECT result FROM agent_session_step WHERE session_id = %s
+                                      AND tool = 'create_calendar_event' ORDER BY n DESC LIMIT 1""",
+                                     res["session_id"])[0][0])
+        self.assertEqual(overlap["conflicts"][0]["title"], "🤖 Repaso Bayes")
         self.assertIn("24h", errors["patch_block"])
         self.assertIn("not found", errors["read_concept"])
         self.assertIn("not valid JSON", errors["search_notes"])
@@ -87,7 +350,8 @@ class AgentBrainTests(AgentDBTestCase):
 
         # Undo of brain actions.
         acts = {r[0]: r[1] for r in self.sql("SELECT kind, id FROM agent_action WHERE source = 'brain'")}
-        self.ok(c.post(f"/agent/actions/{acts['create_calendar_event']}/undo"))
+        for action_id, in self.sql("SELECT id FROM agent_action WHERE kind = 'create_calendar_event'"):
+            self.ok(c.post(f"/agent/actions/{action_id}/undo"))
         self.ok(c.post(f"/agent/actions/{acts['create_task']}/undo"))
         self.assertEqual(self.sql("SELECT COUNT(*) FROM calendar_item")[0][0], 0)
         self.assertEqual(self.sql("SELECT COUNT(*) FROM task")[0][0], 0)

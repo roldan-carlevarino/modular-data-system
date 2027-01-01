@@ -6,6 +6,7 @@ import psycopg2
 from fastapi import APIRouter, HTTPException, Query
 
 from routers.tz import local_today, local_now
+from routers import calendar_recurrence
 
 
 router = APIRouter(prefix="/calendar", tags=["Calendar"])
@@ -63,6 +64,7 @@ def _slot_duration_minutes(start_dt: datetime, end_dt: datetime) -> int:
 
 
 def _ensure_day_slots(cur, target_day: date, start_hour: int = DAY_START_HOUR, end_hour: int = DAY_END_HOUR):
+    calendar_recurrence.lock(cur)
     for hour in range(start_hour, end_hour + 1):
         start_dt = datetime.combine(target_day, time(hour=hour, minute=0))
         end_dt = start_dt + timedelta(hours=1)
@@ -89,7 +91,7 @@ def _ensure_day_slots(cur, target_day: date, start_hour: int = DAY_START_HOUR, e
             )
 
 
-def _ensure_no_time_overlap(
+def _find_time_overlaps(
     cur,
     start_dt: datetime,
     end_dt: datetime,
@@ -107,7 +109,11 @@ def _ensure_no_time_overlap(
 
     cur.execute(
         f"""
-        SELECT ci.id, ci.title
+        SELECT ci.id, ci.title,
+               COALESCE(ci.start_time, cs.start_time + make_interval(mins => COALESCE(ci.start_minute, 0))) AS start_time,
+               COALESCE(ci.end_time, COALESCE(ci.start_time,
+                   cs.start_time + make_interval(mins => COALESCE(ci.start_minute, 0)))
+                   + make_interval(mins => COALESCE(ci.duration_minutes, 60))) AS end_time
         FROM calendar_item ci
         LEFT JOIN calendar_slot cs ON cs.id = ci.calendar_slot_id
         WHERE (
@@ -126,21 +132,13 @@ def _ensure_no_time_overlap(
             ) > %s
         )
           {extra}
-        LIMIT 1
+        ORDER BY start_time, ci.id
         """,
         tuple(params),
     )
 
-    conflict = cur.fetchone()
-    if conflict:
-        raise HTTPException(
-            409,
-            {
-                "message": "Time overlap detected",
-                "conflict_item_id": conflict[0],
-                "conflict_title": conflict[1],
-            },
-        )
+    return [{"id": row[0], "title": row[1], "start": row[2].isoformat(), "end": row[3].isoformat()}
+            for row in cur.fetchall()]
 
 
 def _first_item_in_slot(cur, slot_id: int):
@@ -168,6 +166,7 @@ def _apply_template_if_empty(cur, target_day: date):
         LEFT JOIN calendar_slot cs ON cs.id = ci.calendar_slot_id
         WHERE COALESCE(ci.start_time, cs.start_time) >= %s
           AND COALESCE(ci.start_time, cs.start_time) < %s
+          AND NOT EXISTS (SELECT 1 FROM calendar_recurrence_occurrence ro WHERE ro.item_id = ci.id)
         LIMIT 1
         """,
         (day_start, day_end),
@@ -238,8 +237,9 @@ def get_day_calendar(day: Optional[str] = Query(default=None)):
         conn = _connect()
         cur = conn.cursor()
 
-        _ensure_day_slots(cur, target_day)
+        _ensure_day_slots(cur, target_day, 0, 23)
         _apply_template_if_empty(cur, target_day)
+        calendar_recurrence.materialize_range(cur, target_day - timedelta(days=1), target_day)
         conn.commit()
 
         cur.execute(
@@ -267,7 +267,8 @@ def get_day_calendar(day: Optional[str] = Query(default=None)):
                 i.start_minute,
                 i.start_time,
                 i.end_time,
-                i.featured
+                i.featured,
+                i.calendar_slot_id
             FROM uniq_slots s
             LEFT JOIN LATERAL (
                 SELECT
@@ -280,7 +281,8 @@ def get_day_calendar(day: Optional[str] = Query(default=None)):
                     ci.start_minute,
                     ci.start_time,
                     ci.end_time,
-                    ci.featured
+                    ci.featured,
+                    ci.calendar_slot_id
                 FROM calendar_item ci
                 WHERE (
                     ci.start_time IS NOT NULL
@@ -345,6 +347,8 @@ def get_day_calendar(day: Optional[str] = Query(default=None)):
                 "position": r[7],
                 "duration_minutes": duration_minutes,
                 "start_minute": start_minute,
+                "anchor_slot_id": r[13],
+                "anchor_start_minute": r[9] if r[9] is not None else 0,
                 "start_time": item_start_dt.isoformat() if item_start_dt else None,
                 "end_time": item_end_dt.isoformat() if item_end_dt else None,
                 "featured": item_featured or False,
@@ -386,6 +390,9 @@ def get_month_summary(year: int = Query(...), month: int = Query(...)):
 
         conn = _connect()
         cur = conn.cursor()
+        calendar_recurrence.materialize_range(cur, month_start.date() - timedelta(days=1),
+                                              month_end.date() - timedelta(days=1))
+        conn.commit()
 
         cur.execute(
             """
@@ -455,6 +462,8 @@ def get_month_summary(year: int = Query(...), month: int = Query(...)):
 def get_upcoming_events(days: int = Query(default=7), limit: int = Query(default=12)):
     if days < 1:
         raise HTTPException(400, "days must be >= 1")
+    if days > 3660:
+        raise HTTPException(400, "days must be <= 3660")
     if limit < 1 or limit > 200:
         raise HTTPException(400, "limit must be between 1 and 200")
 
@@ -467,6 +476,8 @@ def get_upcoming_events(days: int = Query(default=7), limit: int = Query(default
 
         conn = _connect()
         cur = conn.cursor()
+        calendar_recurrence.materialize_range(cur, window_start.date() - timedelta(days=1), window_end.date())
+        conn.commit()
 
         cur.execute(
             """
@@ -568,6 +579,7 @@ def get_availability(
         # are counted as busy (mirrors how /calendar/day materialises the day).
         _ensure_day_slots(cur, target_day)
         _apply_template_if_empty(cur, target_day)
+        calendar_recurrence.materialize_range(cur, target_day - timedelta(days=1), target_day)
         conn.commit()
 
         work_start = datetime.combine(target_day, time(hour=DAY_START_HOUR))
@@ -849,7 +861,7 @@ def upsert_slot_item(slot_id: int, payload: dict):
             start_dt = slot_start + timedelta(minutes=start_minute)
             end_dt = start_dt + timedelta(minutes=duration_minutes)
 
-        _ensure_no_time_overlap(cur, start_dt, end_dt, exclude_item_id=item_id)
+        conflicts = _find_time_overlaps(cur, start_dt, end_dt, exclude_item_id=item_id)
 
         if item_id is not None:
             cur.execute(
@@ -908,7 +920,7 @@ def upsert_slot_item(slot_id: int, payload: dict):
         emit_agent_event(cur, "calendar_changed", {"item_id": item_id, "title": title,
                                                    "start": start_dt.isoformat() if start_dt else None})
         conn.commit()
-        return {"ok": True, "slot_id": slot_id, "item_id": item_id}
+        return {"ok": True, "slot_id": slot_id, "item_id": item_id, "conflicts": conflicts}
 
     except HTTPException:
         if conn:
@@ -982,12 +994,15 @@ def swap_slot_items(payload: dict):
         from_new = _target_times(from_item, from_slot["start"], to_slot["start"]) if from_item else None
         to_new = _target_times(to_item, to_slot["start"], from_slot["start"]) if to_item else None
 
-        # Both items move at once, so neither may block the other
         moving_ids = [from_new[0] if from_new else None, to_new[0] if to_new else None]
+        conflicts = []
         if from_new:
-            _ensure_no_time_overlap(cur, from_new[1], from_new[2], exclude_item_ids=moving_ids)
+            conflicts.extend(_find_time_overlaps(cur, from_new[1], from_new[2], exclude_item_ids=moving_ids))
         if to_new:
-            _ensure_no_time_overlap(cur, to_new[1], to_new[2], exclude_item_ids=moving_ids)
+            conflicts.extend(_find_time_overlaps(cur, to_new[1], to_new[2], exclude_item_ids=moving_ids))
+        if from_new and to_new and from_new[1] < to_new[2] and from_new[2] > to_new[1]:
+            conflicts.append({"id": to_new[0], "title": to_item[5],
+                              "start": to_new[1].isoformat(), "end": to_new[2].isoformat()})
 
         if from_new:
             cur.execute(
@@ -1023,6 +1038,7 @@ def swap_slot_items(payload: dict):
             "swapped": True,
             "from_slot_id": from_slot_id,
             "to_slot_id": to_slot_id,
+            "conflicts": conflicts,
         }
 
     except HTTPException:

@@ -111,7 +111,7 @@
       const nodes = body.querySelectorAll('.mermaid-render');
       let i = 0;
       for (const div of nodes) {
-        const code = div.dataset.mermaidCode;
+        const code = decodeDataAttr(div.dataset.mermaidCode);
         if (!code) continue;
         try {
           const id = 'mermaid-preview-' + Date.now() + '-' + (i++);

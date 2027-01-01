@@ -19,6 +19,13 @@ function safeUrl(url) {
   return v ? escapeHtml("https://" + v) : "#";
 }
 
+// Sanitize rendered HTML (markdown output, LLM/user content) before innerHTML.
+// Fails closed: without DOMPurify the markup is shown escaped, never executed.
+function sanitizeHtml(html) {
+  if (typeof DOMPurify === "undefined" || !DOMPurify.isSupported) return escapeHtml(html);
+  return DOMPurify.sanitize(String(html ?? ""), { ADD_ATTR: ["target"] });
+}
+
 // ---- API helper ----
 // Thin wrapper over fetch (auth headers are added by the fetch wrapper in auth.js):
 // builds the URL from API_BASE, JSON-encodes bodies, checks res.ok and parses the

@@ -143,14 +143,14 @@
       // Mermaid
       if (typeof window.mermaid !== 'undefined') {
         contentDiv.querySelectorAll('.mermaid-render').forEach(async (div) => {
-          const code = div.dataset.mermaidCode;
+          const code = decodeDataAttr(div.dataset.mermaidCode);
           if (!code) return;
           try {
             const id = 'mermaid-cancel-' + Date.now() + '-' + Math.random().toString(36).slice(2,7);
             const { svg } = await window.mermaid.render(id, code);
             div.innerHTML = svg;
           } catch (err) {
-            div.innerHTML = `<pre class="diagram-error">\u26a0 ${err.message || 'Diagram error'}</pre>`;
+            div.innerHTML = `<pre class="diagram-error">\u26a0 ${escapeHtml(err.message || 'Diagram error')}</pre>`;
           }
         });
       }

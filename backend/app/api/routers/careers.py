@@ -16,7 +16,6 @@ import re
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
@@ -25,6 +24,7 @@ import psycopg2.extras
 from fastapi import APIRouter, Body, File, HTTPException, Query, UploadFile
 
 from routers.tz import local_today
+from safe_http import safe_get
 
 router = APIRouter(prefix="/careers", tags=["Careers"])
 
@@ -1365,21 +1365,14 @@ def _is_http_url(url: str) -> bool:
     return pu.scheme in ("http", "https") and bool(pu.netloc)
 
 
-def _require_http_url(url: str) -> None:
-    """urllib also opens file:// / ftp:// URLs; only allow web fetches (SSRF guard
-    for user/LLM-supplied 'site' URLs). ValueError is caught by every caller."""
-    if not _is_http_url(url):
-        raise ValueError(f"refusing non-http(s) URL: {url!r}")
-
-
 def _http_get_json(url: str, timeout: int = 25, ua: str = None):
-    _require_http_url(url)
-    req = urllib.request.Request(url, headers={
+    # safe_get is the SSRF guard for user/LLM-supplied URLs (public http(s) only,
+    # redirects re-checked). ValueError is caught by every caller.
+    data = safe_get(url, timeout=timeout, headers={
         "User-Agent": ua or "modular-data-careers/1.0",
         "Accept": "application/json",
     })
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+    return json.loads(data.decode("utf-8", errors="ignore"))
 
 
 def _strip_html(text: str) -> str:
@@ -1393,13 +1386,11 @@ def _strip_html(text: str) -> str:
 
 
 def _http_get_text(url: str, timeout: int = 20, ua: str = None) -> str:
-    _require_http_url(url)
-    req = urllib.request.Request(url, headers={
+    data = safe_get(url, timeout=timeout, headers={
         "User-Agent": ua or "Mozilla/5.0 (compatible; modular-data-careers/1.0)",
         "Accept": "text/html,application/xhtml+xml",
     })
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="ignore")
+    return data.decode("utf-8", errors="ignore")
 
 
 def _html_to_text(html: str) -> str:

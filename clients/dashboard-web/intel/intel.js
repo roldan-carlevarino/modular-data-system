@@ -617,7 +617,7 @@ if (typeof mermaid !== 'undefined') {
     mermaid.initialize({
         startOnLoad: false,
         theme: 'dark',
-        securityLevel: 'loose',
+        securityLevel: 'strict',
         flowchart: { useMaxWidth: true, htmlLabels: true }
     });
 }
@@ -640,7 +640,7 @@ function renderCharts(container) {
 
   container.querySelectorAll('.chart-render:not(.chart-rendered)').forEach(div => {
     try {
-      const json = div.dataset.chartJson;
+      const json = decodeDataAttr(div.dataset.chartJson);
       const config = JSON.parse(json);
       const layoutDefaults = {
         paper_bgcolor: 'transparent',
@@ -658,7 +658,7 @@ function renderCharts(container) {
       Plotly.newPlot(div, config.data || [], layout, { responsive: true, displayModeBar: false });
       div.classList.add('chart-rendered');
     } catch (e) {
-      div.innerHTML = `<pre class="diagram-error">⚠ Chart error: ${e.message}</pre>`;
+      div.innerHTML = `<pre class="diagram-error">⚠ Chart error: ${escapeHtml(e.message)}</pre>`;
     }
   });
 }
@@ -759,7 +759,7 @@ function renderExcels(container) {
     if (typeof x_spreadsheet === 'undefined') return;
     container.querySelectorAll('.excel-render:not(.excel-rendered)').forEach(div => {
         try {
-            const json = div.dataset.excelJson;
+            const json = decodeDataAttr(div.dataset.excelJson);
             const data = JSON.parse(json);
             div.innerHTML = '';
             const xs = x_spreadsheet(div, {
@@ -775,7 +775,7 @@ function renderExcels(container) {
             div.classList.add('excel-rendered');
             setTimeout(() => { try { xs.reRender(); } catch (e) {} }, 50);
         } catch (e) {
-            div.innerHTML = `<pre class="diagram-error">⚠ Excel error: ${e.message}</pre>`;
+            div.innerHTML = `<pre class="diagram-error">⚠ Excel error: ${escapeHtml(e.message)}</pre>`;
         }
     });
 }
@@ -792,7 +792,7 @@ async function renderMermaidPreview(code, container) {
         const { svg } = await mermaid.render(id, code.trim());
         container.innerHTML = svg;
     } catch (err) {
-        container.innerHTML = `<p class="diagram-error">⚠ ${err.message || 'Syntax error'}</p>`;
+        container.innerHTML = `<p class="diagram-error">⚠ ${escapeHtml(err.message || 'Syntax error')}</p>`;
     }
 }
 
@@ -1388,7 +1388,22 @@ function convertCellToDropdown(td, values, selected) {
 // ===============================
 // ...existing code...
 
+// All block HTML goes through DOMPurify: content can come from the LLM ingest or
+// external documents. data-* payloads are URI-encoded because DOMPurify drops
+// attribute values containing `-->` / `]>`, which are common in Mermaid code.
 function contentToHtml(text) {
+  return sanitizeHtml(_contentToHtmlUnsafe(text));
+}
+
+function encodeDataAttr(value) {
+  return encodeURIComponent(value);
+}
+
+function decodeDataAttr(value) {
+  try { return decodeURIComponent(value || ''); } catch { return value || ''; }
+}
+
+function _contentToHtmlUnsafe(text) {
   if (!text) return '';
   // Strip all post-it note prefixes before rendering
   text = text.replace(/^(:::note\n[\s\S]*?\n:::\n?)+/, '');
@@ -1399,7 +1414,7 @@ function contentToHtml(text) {
     const code = mermaidMatch[1].trim();
     const id = 'mermaid-view-' + (++_diagramIdCounter);
     // Return a placeholder div; we'll render it async after insertion
-    return `<div class="mermaid-render" data-mermaid-code="${code.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}">\n<pre class="mermaid-loading">Loading diagram\u2026</pre></div>`;
+    return `<div class="mermaid-render" data-mermaid-code="${encodeDataAttr(code)}">\n<pre class="mermaid-loading">Loading diagram\u2026</pre></div>`;
   }
 
   // 0b. Protect ```chart blocks before markdown parsing
@@ -1491,7 +1506,7 @@ function contentToHtml(text) {
 
   // 4. Restore chart blocks as placeholder divs (rendered later by renderCharts)
   chartChunks.forEach((json, i) => {
-    const safe = json.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    const safe = encodeDataAttr(json);
     const div = `<div class="chart-render" data-chart-json="${safe}"></div>`;
     const ph = chartPH(i);
     html = html.replace(`<p>${ph}</p>`, div);
@@ -1500,7 +1515,7 @@ function contentToHtml(text) {
 
   // 4b. Restore excel blocks as placeholder divs (rendered later by renderExcels)
   excelChunks.forEach((json, i) => {
-    const safe = json.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    const safe = encodeDataAttr(json);
     const div = `<div class="excel-render" data-excel-json="${safe}"></div>`;
     const ph = excelPH(i);
     html = html.replace(`<p>${ph}</p>`, div);
@@ -1623,14 +1638,14 @@ async function renderKnowledge(blocks) {
 
   // Render Mermaid diagrams in view mode
   viewer.querySelectorAll('.mermaid-render').forEach(async (div) => {
-    const code = div.dataset.mermaidCode;
+    const code = decodeDataAttr(div.dataset.mermaidCode);
     if (code && typeof mermaid !== 'undefined') {
       try {
         const id = 'mermaid-view-' + (++_diagramIdCounter);
         const { svg } = await mermaid.render(id, code);
         div.innerHTML = svg;
       } catch (err) {
-        div.innerHTML = `<pre class="diagram-error">\u26a0 Diagram error: ${err.message || 'Unknown'}</pre>`;
+        div.innerHTML = `<pre class="diagram-error">\u26a0 Diagram error: ${escapeHtml(err.message || 'Unknown')}</pre>`;
       }
     }
   });
@@ -1962,14 +1977,14 @@ async function handleEditClick(event) {
 
             // Render Mermaid diagrams after save
             contentDiv.querySelectorAll('.mermaid-render').forEach(async (div) => {
-                const code = div.dataset.mermaidCode;
+                const code = decodeDataAttr(div.dataset.mermaidCode);
                 if (code && typeof mermaid !== 'undefined') {
                     try {
                         const id = 'mermaid-view-' + (++_diagramIdCounter);
                         const { svg } = await mermaid.render(id, code);
                         div.innerHTML = svg;
                     } catch (err) {
-                        div.innerHTML = `<pre class="diagram-error">\u26a0 ${err.message}</pre>`;
+                        div.innerHTML = `<pre class="diagram-error">\u26a0 ${escapeHtml(err.message)}</pre>`;
                     }
                 }
             });

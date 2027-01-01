@@ -148,7 +148,9 @@ window.fetch = function(url, options = {}) {
     }
     // If we get a 403 and it's the demo user, show a friendly toast
     if (response.status === 403 && isApiCall && isDemoUser()) {
-      showDemoToast('Demo account is read-only');
+      response.clone().json()
+        .then(d => showDemoToast(d && d.detail))
+        .catch(() => showDemoToast());
     }
     return response;
   });

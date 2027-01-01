@@ -412,6 +412,9 @@ def log_mental(payload: MentalLogCreate):
             """, (today, payload.sleep_hours, payload.stress, payload.journal_note))
         
         row = cur.fetchone()
+        from agent_events import emit as emit_agent_event
+        emit_agent_event(cur, "mental_logged", {"sleep_hours": row[0], "stress": row[1],
+                                                "has_journal": bool(row[2])})
         conn.commit()
         
         return {

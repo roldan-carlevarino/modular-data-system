@@ -354,6 +354,16 @@ String get_agent_watch_json() {
     return get_json("/agent/watch");
 }
 
+// The text must be plain ASCII without quotes/backslashes (it is embedded as-is).
+bool send_agent_watch_message(const String &text) {
+    return post_json("/agent/chat", "{\"text\":\"" + text + "\",\"channel\":\"watch\"}");
+}
+
+// {"status": "thinking" | "done" | "none", "text": "..."} for the latest watch message.
+String get_agent_watch_reply_json() {
+    return get_json("/agent/watch/reply");
+}
+
 bool add_water_intake(int water_increase, const String &water_event) {
     if (water_increase <= 0) {
         last_api_error = "Invalid water increase";

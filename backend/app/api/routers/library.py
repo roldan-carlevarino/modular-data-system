@@ -300,6 +300,8 @@ def create_item(payload: dict):
                 VALUES (%s, %s, %s, %s, %s)
             """, (new_id, label, url, link.get("kind") or "main", idx))
 
+        from agent_events import emit as emit_agent_event
+        emit_agent_event(cur, "library_item_added", {"item_id": new_id, "title": title})
         conn.commit()
         return {"id": new_id}
     except HTTPException:
@@ -411,6 +413,9 @@ def update_item(item_id: int, payload: dict):
                     (item_id, int(cid)),
                 )
 
+        if "status" in payload:
+            from agent_events import emit as emit_agent_event
+            emit_agent_event(cur, "library_status_changed", {"item_id": item_id, "status": payload["status"]})
         conn.commit()
         return {"ok": True}
     except HTTPException:
@@ -657,6 +662,8 @@ def create_note(item_id: int, payload: dict):
             (item_id, body),
         )
         new_id = cur.fetchone()[0]
+        from agent_events import emit as emit_agent_event
+        emit_agent_event(cur, "library_note_added", {"item_id": item_id})
         conn.commit()
         return {"id": new_id}
     finally:

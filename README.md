@@ -61,7 +61,7 @@ modular-data-system/
 | **Insights** | Cross-module summaries |
 | **Knowledge Engine** | Documents, concepts, embeddings and chat (`/kn`) |
 | **Notes** | Profile-scoped sticky notes (see `docs/notes-api.md`) |
-| **Agent** | Autonomous LLM agent that decides on its own how to improve Intel and your study plan (notes, reminders, tasks, calendar), with undo (see `docs/agent.md`) |
+| **Agent** | Always-on LLM agent that reasons over the whole dashboard (Intel, reviews, calendar, tasks, focus, projects, Library, sources, math, careers, health, news) and acts on its own (reminders, tasks, calendar, new notes) with undo; changes to your existing notes are only proposed for you to accept. Chat from Home, the T-Watch or voice (see `docs/agent.md`) |
 
 ### Scheduled Jobs (Crons)
 

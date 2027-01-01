@@ -321,6 +321,8 @@ def get_today_session(routine_id: Optional[int] = None):
             RETURNING id
         """, (today, routine_id))
         new_id = cur.fetchone()[0]
+        from agent_events import emit as emit_agent_event
+        emit_agent_event(cur, "gym_session_started", {"routine": routine_name})
         conn.commit()
 
         cur.close()

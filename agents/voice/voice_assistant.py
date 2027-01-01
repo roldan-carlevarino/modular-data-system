@@ -41,6 +41,8 @@ Config via environment variables:
   POLL_TIMEOUT    Max seconds to wait per turn  (default 120)
   SPEAK           1 to speak answers via `say`  (default 1 on macOS)
   SPEAK_VOICE     macOS voice name              (default system default)
+  VOICE_TARGET    kn = Knowledge Engine RAG chat; agent = the dashboard agent
+                  (/agent/chat: it can also act: reminders, tasks...) (default kn)
 """
 
 import os
@@ -69,6 +71,7 @@ POLL_TIMEOUT = float(os.environ.get("POLL_TIMEOUT", "120"))
 _IS_MAC = platform.system() == "Darwin"
 SPEAK = os.environ.get("SPEAK", "1" if _IS_MAC else "0") == "1"
 SPEAK_VOICE = os.environ.get("SPEAK_VOICE", "")
+VOICE_TARGET = os.environ.get("VOICE_TARGET", "kn")
 
 # Strip chat citation markers ([U12], 📊) so the spoken answer sounds natural.
 _SPEAK_CLEAN = re.compile(r"\[U\d+[^\]]*\]|📊")
@@ -195,9 +198,25 @@ def load_whisper():
                         compute_type=WHISPER_COMPUTE)
 
 
+def ask_agent(session, question):
+    """Talk to the dashboard agent; the reply arrives through the watch channel (short, plain text)."""
+    r = session.post(f"{API_BASE}/agent/chat", json={"text": question, "channel": "watch"}, timeout=30)
+    r.raise_for_status()
+    message_id = r.json()["id"]
+    deadline = time.time() + POLL_TIMEOUT
+    while time.time() < deadline:
+        time.sleep(POLL_INTERVAL * 2)
+        pr = session.get(f"{API_BASE}/agent/watch/reply", params={"after_id": message_id, "raw": "true"}, timeout=30)
+        pr.raise_for_status()
+        data = pr.json()
+        if data.get("status") == "done":
+            return data.get("text") or ""
+    raise VoiceError("timed out waiting for the agent")
+
+
 def main():
     print(f"voice-assistant starting: api={API_BASE} "
-          f"whisper={WHISPER_MODEL} lang={WHISPER_LANG} speak={SPEAK}")
+          f"whisper={WHISPER_MODEL} lang={WHISPER_LANG} speak={SPEAK} target={VOICE_TARGET}")
     token = login()
     session = make_session(token)
     model = load_whisper()
@@ -217,7 +236,10 @@ def main():
                 continue
             print(f"  Tú: {question}")
             print("  Pensando...")
-            answer = ask_chat(session, question, history[-HISTORY_TURNS:])
+            if VOICE_TARGET == "agent":
+                answer = ask_agent(session, question)
+            else:
+                answer = ask_chat(session, question, history[-HISTORY_TURNS:])
             print(f"\n  Asistente: {answer}\n")
             speak(answer)
             history.append({"question": question, "answer": answer})

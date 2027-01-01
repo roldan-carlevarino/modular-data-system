@@ -140,6 +140,9 @@ def create_session(payload: SessionPayload):
                 ],
             )
 
+        from agent_events import emit as emit_agent_event
+        emit_agent_event(cur, "math_session", {"correct": correct, "wrong": wrong,
+                                               "score_per_min": round(score_per_min, 1)})
         conn.commit()
         return {
             "id": session_id,

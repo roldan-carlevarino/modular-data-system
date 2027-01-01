@@ -47,6 +47,13 @@ def _record_revision_safely(cur, block_id, content, name):
     except Exception as e:
         cur.execute("ROLLBACK TO SAVEPOINT block_rev")
         print(f"[intel] revision not recorded for block {block_id}: {e}")
+    cur.execute("SAVEPOINT stale_proposals")
+    try:
+        cur.execute("""UPDATE agent_proposal SET status = 'stale', resolved_at = NOW()
+                       WHERE block_id = %s AND status = 'pending'""", (block_id,))
+        cur.execute("RELEASE SAVEPOINT stale_proposals")
+    except Exception:
+        cur.execute("ROLLBACK TO SAVEPOINT stale_proposals")
     emit_agent_event(cur, "block_saved", {"block_id": block_id, "title": name})
 
 

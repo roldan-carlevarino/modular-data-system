@@ -1,6 +1,7 @@
 // ============================================================
-// HOME — Knowledge agent panel: what the agent did to Intel on its own
-// (with undo) and the reminders it raised. Backend: routers/agent.py.
+// HOME — Knowledge agent panel: what the agent did (with undo), the
+// reminders it raised and the changes to your notes it proposes (it never
+// edits them on its own). Backend: routers/agent.py.
 // ============================================================
 
 (function () {
@@ -197,6 +198,129 @@
   // ---------------------------------------------------------------
   // Chat with the agent: it answers (and acts) in a session started right away.
   // ---------------------------------------------------------------
+  // ---------------------------------------------------------------
+  // Proposals: suggested edits to Intel notes, shown as a line diff.
+  // ---------------------------------------------------------------
+  let review = null;
+
+  function lineDiff(a, b) {
+    const x = a.split('\n'), y = b.split('\n');
+    const n = x.length, m = y.length;
+    if (n * m > 400000) {
+      return [...x.map(t => ['-', t]), ...y.map(t => ['+', t])];
+    }
+    const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        dp[i][j] = x[i] === y[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    const out = [];
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (x[i] === y[j]) { out.push([' ', x[i]]); i++; j++; }
+      else if (dp[i + 1][j] >= dp[i][j + 1]) out.push(['-', x[i++]]);
+      else out.push(['+', y[j++]]);
+    }
+    while (i < n) out.push(['-', x[i++]]);
+    while (j < m) out.push(['+', y[j++]]);
+    return out;
+  }
+
+  function renderDiff(before, after) {
+    const box = node('div', 'agent-proposal__diff');
+    const lines = lineDiff(before || '', after || '');
+    // Collapse long unchanged stretches, keeping 2 lines of context.
+    const keep = lines.map((l, k) => l[0] !== ' ' ||
+      lines.slice(Math.max(0, k - 2), k + 3).some(o => o[0] !== ' '));
+    let skipped = 0;
+    lines.forEach((l, k) => {
+      if (!keep[k]) { skipped++; return; }
+      if (skipped) { box.append(node('div', 'agent-proposal__line is-skip', `… ${skipped} unchanged line(s)`)); skipped = 0; }
+      const cls = l[0] === '+' ? ' is-add' : l[0] === '-' ? ' is-del' : '';
+      box.append(node('div', `agent-proposal__line${cls}`, `${l[0]} ${l[1]}`));
+    });
+    if (skipped) box.append(node('div', 'agent-proposal__line is-skip', `… ${skipped} unchanged line(s)`));
+    return box;
+  }
+
+  function closeReview() {
+    if (review) review.style.display = 'none';
+    document.body.style.overflow = '';
+  }
+
+  function buildReview() {
+    review = node('div', 'rel-overlay agent-proposals');
+    review.style.display = 'none';
+    review.innerHTML = `
+      <div class="rel-modal healthcare-modal healthcare-modal--large agent-settings__modal" role="dialog"
+           aria-modal="true" aria-labelledby="agentProposalsTitle">
+        <div class="rel-header">
+          <span class="rel-title" id="agentProposalsTitle">Proposed changes to your notes</span>
+          <button class="rel-close" type="button" aria-label="Close">&#x2715;</button>
+        </div>
+        <div class="healthcare-modal-body agent-settings__body" data-role="list"></div>
+      </div>`;
+    document.body.appendChild(review);
+    review.addEventListener('click', (e) => { if (e.target === review) closeReview(); });
+    review.querySelector('.rel-close').addEventListener('click', closeReview);
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && review.style.display !== 'none') closeReview();
+    });
+  }
+
+  async function loadProposals() {
+    const list = review.querySelector('[data-role="list"]');
+    let items;
+    try {
+      items = await api.get('/agent/proposals');
+    } catch (err) {
+      list.replaceChildren(node('p', 'agent-settings__hint', err.message || 'Could not load proposals'));
+      return;
+    }
+    if (!items.length) {
+      list.replaceChildren(node('p', 'agent-settings__hint', 'No pending proposals.'));
+      return;
+    }
+    list.replaceChildren(...items.map(p => {
+      const card = node('div', 'agent-proposal');
+      const head = node('div', 'agent-proposal__head');
+      const title = node('span', 'agent-proposal__title', p.title ? `«${p.title}»` : (p.kind === 'concept_move' ? 'Concept tree' : 'Note'));
+      if (p.concept_id) {
+        title.classList.add('is-link');
+        title.addEventListener('click', () => { closeReview(); openConcept(p.concept_id); });
+      }
+      head.append(title, node('span', 'home-agent__time', `${p.tool} · ${timeAgo(p.created_at)}`));
+      card.append(head, node('div', 'agent-proposal__summary', p.summary));
+      if (p.kind === 'block_edit') card.append(renderDiff(p.before, p.after));
+      else card.append(node('div', 'agent-proposal__summary', `New parent: ${p.new_parent || '(top level)'}`));
+      const actions = node('div', 'agent-proposal__actions');
+      const act = (verb) => async () => {
+        try {
+          await api.post(`/agent/proposals/${p.id}/${verb}`);
+        } catch (err) {
+          alert(err.message || 'Failed');
+        }
+        await loadProposals();
+        render();
+      };
+      const accept = button('Accept', 'Apply this change to the note', act('accept'));
+      accept.className = 'btn-primary';
+      const reject = button('Reject', 'Discard it (rejecting often teaches the agent to stop)', act('reject'));
+      reject.className = 'btn-secondary';
+      actions.append(reject, accept);
+      card.append(actions);
+      return card;
+    }));
+  }
+
+  async function openProposals() {
+    if (!review) buildReview();
+    review.style.display = 'flex';
+    document.body.style.overflow = 'hidden';
+    await loadProposals();
+  }
+
   let chat = null;
   let chatLastId = 0;
   let chatPoll = null;
@@ -313,6 +437,15 @@
     }
     const items = [];
 
+    if (b.pending_proposals) {
+      const row = node('div', 'home-agent__item home-agent__item--proposal');
+      const text = node('span', 'home-agent__text is-link',
+        `${b.pending_proposals} proposed change(s) to your notes — review`);
+      text.addEventListener('click', openProposals);
+      row.append(node('span', 'home-agent__icon', '📝'), text);
+      items.push(row);
+    }
+
     b.reminders.forEach(r => {
       const row = node('div', 'home-agent__item home-agent__item--reminder');
       const text = node('span', 'home-agent__text', r.text);
@@ -389,5 +522,5 @@
     if (typeof visibleInterval === 'function') visibleInterval(render, REFRESH_MS);
   });
 
-  window.homeAgent = { refresh: render, openSettings, openChat };
+  window.homeAgent = { refresh: render, openSettings, openChat, openProposals };
 })();

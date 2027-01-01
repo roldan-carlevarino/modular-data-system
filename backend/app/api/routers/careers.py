@@ -229,6 +229,9 @@ def create_application(payload: dict):
         new_id = cur.fetchone()[0]
         # Initial event
         _insert_status_event(cur, new_id, status, None)
+        from agent_events import emit as emit_agent_event
+        emit_agent_event(cur, "application_changed", {"application_id": new_id, "company": company,
+                                                      "role": role, "status": status})
         conn.commit()
         return {"id": new_id}
     except HTTPException:
@@ -2763,6 +2766,9 @@ def update_application(app_id: int, payload: dict):
             raise HTTPException(404, "Application not found")
         if "status" in payload and payload["status"] != prev_status:
             _insert_status_event(cur, app_id, payload["status"], prev_status)
+            from agent_events import emit as emit_agent_event
+            emit_agent_event(cur, "application_changed", {"application_id": app_id,
+                                                          "status": payload["status"], "previous": prev_status})
         conn.commit()
         return {"ok": True}
     except HTTPException:
@@ -2896,6 +2902,8 @@ def create_event(app_id: int, payload: dict):
         new_id = cur.fetchone()[0]
         # Touch application updated_at so it bubbles up in lists
         cur.execute("UPDATE career_application SET updated_at = NOW() WHERE id = %s", (app_id,))
+        from agent_events import emit as emit_agent_event
+        emit_agent_event(cur, "application_event", {"application_id": app_id, "kind": kind, "title": title})
         conn.commit()
         return {"id": new_id}
     except HTTPException:

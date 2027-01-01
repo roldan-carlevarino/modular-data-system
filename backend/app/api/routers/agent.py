@@ -9,8 +9,11 @@ Loop (background thread, every AGENT_DETECT_HOURS):
      knowledge worker (AGENT_MODEL on Ollama) and applied automatically when the
      result passes validation.
 
-Every change is logged in agent_action with what is needed to undo it, edited
-blocks get a post-it note, and block snapshots go to knowledge_block_revision.
+The owner's notes are never edited on the agent's own: every change to an
+existing block (or to the concept tree) becomes an agent_proposal that he
+accepts or rejects from the dashboard. Everything else (reminders, new notes
+marked with a post-it, ...) is logged in agent_action with what is needed to
+undo it, and block snapshots go to knowledge_block_revision.
 Undoing 3 changes of the same kind within 30 days pauses that kind.
 """
 import difflib
@@ -39,6 +42,7 @@ USER_EDIT_GRACE = timedelta(hours=24)
 BLOCK_COOLDOWN = timedelta(days=7)
 TASK_LEASE_MINUTES = 30
 MAX_NOTE_CHARS = 7000  # longer notes don't fit the prompt, so the LLM never rewrites them
+MAX_PENDING_PROPOSALS = 10
 PAUSE_AFTER_UNDOS = 3
 MIN_CONFIDENCE = 0.6
 LLM_KINDS = {"block_todo": "complete", "block_thin": "complete",
@@ -144,6 +148,26 @@ def migrate():
             )
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS agent_task_status_idx ON agent_task(status, id)")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS agent_proposal (
+                id SERIAL PRIMARY KEY,
+                kind TEXT NOT NULL,                    -- block_edit | concept_move
+                tool TEXT NOT NULL,                    -- what produced it (patch_block, rewrite, fix_link...)
+                block_id INTEGER REFERENCES knowledge_blocks(id) ON DELETE CASCADE,
+                concept_id INTEGER REFERENCES knowledge_concepts(id) ON DELETE CASCADE,
+                finding_id INTEGER REFERENCES agent_finding(id) ON DELETE SET NULL,
+                before_hash TEXT,
+                new_content TEXT,
+                data JSONB NOT NULL DEFAULT '{}'::jsonb,
+                summary TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'rule',
+                model TEXT,
+                status TEXT NOT NULL DEFAULT 'pending', -- pending|accepted|rejected|stale|superseded
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                resolved_at TIMESTAMPTZ
+            )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS agent_proposal_status_idx ON agent_proposal(status, created_at DESC)")
         cur.execute("ALTER TABLE agent_task ADD COLUMN IF NOT EXISTS before_hash TEXT")
         cur.execute("ALTER TABLE agent_task ADD COLUMN IF NOT EXISTS instructions TEXT")
         conn.commit()
@@ -345,12 +369,25 @@ def _detect_projects(cur):
 # ---------- planning ----------
 
 def _paused_kinds(cur):
+    """Finding kinds / brain tools whose changes the owner undid or rejected 3+ times in 30 days.
+    Writing the brain requested counts for its finding kind and for request_writing."""
     cur.execute("""
-        SELECT finding_kind FROM agent_action
-        WHERE status = 'undone' AND undone_at > NOW() - INTERVAL '30 days' AND finding_kind IS NOT NULL
-        GROUP BY finding_kind HAVING COUNT(*) >= %s
+        WITH undone AS (
+            SELECT a.finding_kind AS k, f.data->>'requested_by' AS requested_by
+            FROM agent_action a LEFT JOIN agent_finding f ON f.id = a.finding_id
+            WHERE a.status = 'undone' AND a.undone_at > NOW() - INTERVAL '30 days'
+            UNION ALL
+            SELECT COALESCE(f.kind, p.tool), f.data->>'requested_by'
+            FROM agent_proposal p LEFT JOIN agent_finding f ON f.id = p.finding_id
+            WHERE p.status = 'rejected' AND p.resolved_at > NOW() - INTERVAL '30 days'
+        )
+        SELECT k FROM (
+            SELECT k FROM undone WHERE k IS NOT NULL
+            UNION ALL
+            SELECT 'request_writing' FROM undone WHERE requested_by = 'brain'
+        ) x GROUP BY k HAVING COUNT(*) >= %s
     """, (PAUSE_AFTER_UNDOS,))
-    return {r["finding_kind"] for r in cur.fetchall()}
+    return {r["k"] for r in cur.fetchall()}
 
 
 def _local_day_start():
@@ -419,6 +456,98 @@ def _apply_block_edit(cur, block_id, new_body, note, finding, kind, source, mode
     return action_id
 
 
+def propose_block_edit(cur, block_id, new_body, summary, tool, source, finding=None, model=None):
+    """Store a suggested new body for a block; the owner accepts or rejects it."""
+    cur.execute("SELECT content FROM knowledge_blocks WHERE id = %s", (block_id,))
+    row = cur.fetchone()
+    if not row:
+        raise ValueError("block disappeared")
+    before = row["content"] or ""
+    notes, body = _note_prefix_and_body(before)
+    if new_body.strip() == body.strip():
+        return None
+    cur.execute("SELECT COUNT(*) AS n FROM agent_proposal WHERE status = 'pending'")
+    if cur.fetchone()["n"] >= MAX_PENDING_PROPOSALS:
+        raise ValueError(f"{MAX_PENDING_PROPOSALS} proposals are already waiting for the owner")
+    cur.execute("UPDATE agent_proposal SET status = 'superseded', resolved_at = NOW() "
+                "WHERE block_id = %s AND status = 'pending'", (block_id,))
+    cur.execute("""
+        INSERT INTO agent_proposal (kind, tool, block_id, finding_id, before_hash, new_content, summary, source, model)
+        VALUES ('block_edit', %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
+    """, (tool, block_id, finding["id"] if finding else None, intel_cards.content_hash(before),
+          notes + new_body.lstrip("\n"), summary[:300], source, model))
+    return cur.fetchone()["id"]
+
+
+def propose_concept_move(cur, concept_id, new_parent_id, summary, source, model=None):
+    cur.execute("SELECT COUNT(*) AS n FROM agent_proposal WHERE status = 'pending'")
+    if cur.fetchone()["n"] >= MAX_PENDING_PROPOSALS:
+        raise ValueError(f"{MAX_PENDING_PROPOSALS} proposals are already waiting for the owner")
+    cur.execute("UPDATE agent_proposal SET status = 'superseded', resolved_at = NOW() "
+                "WHERE kind = 'concept_move' AND concept_id = %s AND status = 'pending'", (concept_id,))
+    cur.execute("""
+        INSERT INTO agent_proposal (kind, tool, concept_id, data, summary, source, model)
+        VALUES ('concept_move', 'move_concept', %s, %s, %s, %s, %s) RETURNING id
+    """, (concept_id, json.dumps({"new_parent_id": new_parent_id}), summary[:300], source, model))
+    return cur.fetchone()["id"]
+
+
+def accept_proposal(cur, proposal_id):
+    cur.execute("SELECT * FROM agent_proposal WHERE id = %s FOR UPDATE", (proposal_id,))
+    p = cur.fetchone()
+    if not p:
+        raise HTTPException(404, "Proposal not found")
+    if p["status"] != "pending":
+        raise HTTPException(409, f"Proposal is {p['status']}")
+    kind = p["tool"]
+    if p["finding_id"]:
+        cur.execute("SELECT kind FROM agent_finding WHERE id = %s", (p["finding_id"],))
+        row = cur.fetchone()
+        kind = row["kind"] if row else kind
+    fake_finding = {"id": p["finding_id"], "kind": kind, "subject_type": "block", "subject_id": p["block_id"]}
+    if p["kind"] == "block_edit":
+        cur.execute("SELECT content FROM knowledge_blocks WHERE id = %s FOR UPDATE", (p["block_id"],))
+        row = cur.fetchone()
+        if not row or intel_cards.content_hash(row["content"] or "") != p["before_hash"]:
+            cur.execute("UPDATE agent_proposal SET status = 'stale', resolved_at = NOW() WHERE id = %s", (proposal_id,))
+            raise HTTPException(409, "The note changed since the proposal; it is no longer valid")
+        _, body = _note_prefix_and_body(p["new_content"] or "")
+        action_id = _apply_block_edit(cur, p["block_id"], body, None, fake_finding, kind, "proposal",
+                                      p["model"], summary=f"Accepted: {p['summary']}")
+    else:
+        new_parent = (p["data"] or {}).get("new_parent_id")
+        cur.execute("SELECT parent_concept_id, name FROM knowledge_concepts WHERE id = %s", (p["concept_id"],))
+        c = cur.fetchone()
+        if not c:
+            raise HTTPException(404, "Concept no longer exists")
+        if new_parent:
+            cur.execute("""
+                WITH RECURSIVE d AS (SELECT id FROM knowledge_concepts WHERE id = %s
+                    UNION ALL SELECT k.id FROM knowledge_concepts k JOIN d ON k.parent_concept_id = d.id)
+                SELECT 1 FROM d WHERE id = %s""", (p["concept_id"], new_parent))
+            if cur.fetchone():
+                raise HTTPException(409, "That move would create a cycle")
+        cur.execute("UPDATE knowledge_concepts SET parent_concept_id = %s WHERE id = %s", (new_parent, p["concept_id"]))
+        action_id = _log_action(cur, {**fake_finding, "subject_type": "concept", "subject_id": p["concept_id"]},
+                                "move_concept", f"Accepted: {p['summary']}",
+                                {"type": "concept_move", "concept_id": p["concept_id"],
+                                 "old_parent_id": c["parent_concept_id"]}, source="proposal", model=p["model"])
+    cur.execute("UPDATE agent_proposal SET status = 'accepted', resolved_at = NOW() WHERE id = %s", (proposal_id,))
+    if p["finding_id"]:
+        _set_finding(cur, p["finding_id"], "acted")
+    return action_id
+
+
+def reject_proposal(cur, proposal_id):
+    cur.execute("""UPDATE agent_proposal SET status = 'rejected', resolved_at = NOW()
+                   WHERE id = %s AND status = 'pending' RETURNING finding_id""", (proposal_id,))
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(404, "Pending proposal not found")
+    if row["finding_id"]:
+        _set_finding(cur, row["finding_id"], "dismissed")
+
+
 def _fix_links(cur, finding, concept_names):
     """Fix [[typo]] links with a confident match; remind about the rest."""
     cur.execute("SELECT content FROM knowledge_blocks WHERE id = %s", (finding["subject_id"],))
@@ -441,8 +570,14 @@ def _fix_links(cur, finding, concept_names):
         notes, body = _note_prefix_and_body(content)
         new_body = LINK_RE.sub(repl, body)
         summary = "Fixed links: " + ", ".join(f"[[{a}]] → [[{b}]]" for a, b in fixes.items())
-        _apply_block_edit(cur, finding["subject_id"], new_body, None, finding, "fix_link", "rule",
-                          summary=summary)
+        try:
+            propose_block_edit(cur, finding["subject_id"], new_body, summary, "fix_link", "rule", finding)
+        except ValueError:
+            # Proposal queue full: keep the finding open so a later cycle proposes it.
+            if unknown:
+                _reminder(cur, finding, f"«{finding['data']['title']}» links to missing concept(s): "
+                                        + ", ".join(f"[[{u}]]" for u in unknown))
+            return
     if unknown:
         _reminder(cur, finding, f"«{finding['data']['title']}» links to missing concept(s): "
                                 + ", ".join(f"[[{u}]]" for u in unknown))
@@ -814,8 +949,17 @@ def apply_result(cur, task_id, output, model=None):
         return {"applied": False, "reason": reason}
 
     if built["block_id"]:
-        action_id = _apply_block_edit(cur, built["block_id"], content, f"Agent: {summary}", finding,
-                                      task["kind"], "llm", model)
+        # The owner's notes are never edited directly: this becomes a proposal.
+        try:
+            proposal_id = propose_block_edit(cur, built["block_id"], content, summary, task["kind"], "llm",
+                                             finding, model)
+        except ValueError as e:
+            _finish_task(cur, task_id, "done", str(e))
+            _set_finding(cur, finding["id"], "open")
+            return {"applied": False, "reason": str(e)}
+        _finish_task(cur, task_id, "done")
+        _set_finding(cur, finding["id"], "acted" if proposal_id else "skipped")
+        return {"applied": False, "proposed": bool(proposal_id), "proposal_id": proposal_id, "confidence": confidence}
     else:
         from routers.intel import _extract_title
         note = f":::note\n🤖 Agent: {summary}\n:::\n"
@@ -919,7 +1063,7 @@ def undo_action(cur, action_id):
             if undo.get("after_hash") and intel_cards.content_hash(row["content"] or "") != undo["after_hash"]:
                 raise HTTPException(409, "You edited this note after the agent created it; delete it by hand")
             cur.execute("DELETE FROM knowledge_blocks WHERE id = %s", (undo["block_id"],))
-    elif kind in ("concept_create", "concept_move", "task_create", "calendar_create"):
+    elif kind in ("concept_create", "concept_move", "task_create", "calendar_create", "concept_project_link"):
         from routers import agent_brain
         agent_brain.undo(cur, undo)
     elif "reminder_id" in undo:
@@ -972,6 +1116,18 @@ def update_reminder(reminder_id: int, payload: dict = Body(...)):
         raise
     finally:
         conn.close()
+
+
+def _pending_proposals(cur):
+    cur.execute("SAVEPOINT pp")
+    try:
+        cur.execute("SELECT COUNT(*) AS n FROM agent_proposal WHERE status = 'pending'")
+        n = cur.fetchone()["n"]
+        cur.execute("RELEASE SAVEPOINT pp")
+        return n
+    except psycopg2.Error:
+        cur.execute("ROLLBACK TO SAVEPOINT pp")
+        return 0
 
 
 def _subject_label(cur, stype, sid):
@@ -1042,6 +1198,7 @@ def briefing(limit: int = 8):
         return {
             "mode": "brain" if agent_brain.enabled() else "rules",
             "last_session": session,
+            "pending_proposals": _pending_proposals(cur),
             "last_message": {**last_msg, "created_at": last_msg["created_at"].isoformat()} if last_msg else None,
             "reminders": reminders,
             "actions": actions,
@@ -1072,6 +1229,8 @@ def watch_summary():
             text = reminders[0]
             if len(reminders) > 1:
                 text = f"({len(reminders)}) {text}"
+        elif _pending_proposals(cur):
+            text = f"{_pending_proposals(cur)} note change(s) to review"
         elif edits:
             text = f"{edits} Intel improvement(s) today"
         else:
@@ -1080,6 +1239,40 @@ def watch_summary():
         plain = re.sub(r"[^\x20-\x7E]|[\"\\]", "", text.replace("«", "'").replace("»", "'").replace("—", "-")
                        .replace("≈", "~").replace("→", "->"))
         return {"text": plain[:60], "reminders": len(reminders), "edits_today": edits}
+    finally:
+        conn.close()
+
+
+def _watch_plain(text):
+    # Plain ASCII without quotes/backslashes: the watch's tiny JSON parser doesn't unescape.
+    text = (text.replace("«", "'").replace("»", "'").replace("—", "-").replace("≈", "~").replace("→", "->")
+            .replace("\n", " "))
+    import unicodedata
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    return re.sub(r"[\"\\]", "", text)
+
+
+@router.get("/watch/reply")
+def watch_reply(after_id: int = 0, raw: bool = False):
+    """Poll from the watch after POST /agent/chat {channel: 'watch'}: first agent answer after
+    that message (default: the latest message sent from the watch)."""
+    conn = _conn()
+    try:
+        cur = _dict_cur(conn)
+        if not after_id:
+            cur.execute("SELECT MAX(id) AS id FROM agent_message WHERE role = 'owner' AND channel = 'watch'")
+            after_id = cur.fetchone()["id"]
+            if not after_id:
+                return {"status": "none", "text": ""}
+        cur.execute("SELECT text FROM agent_message WHERE role = 'agent' AND id > %s ORDER BY id LIMIT 1", (after_id,))
+        row = cur.fetchone()
+        if row:
+            return {"status": "done", "text": row["text"] if raw else _watch_plain(row["text"])[:400]}
+        cur.execute("SELECT status FROM agent_message WHERE id = %s", (after_id,))
+        own = cur.fetchone()
+        if own and own["status"] == "answered":
+            return {"status": "done", "text": "No answer"}
+        return {"status": "thinking", "text": ""}
     finally:
         conn.close()
 
@@ -1180,8 +1373,9 @@ def chat_send(background_tasks: BackgroundTasks, payload: dict = Body(...)):
     conn = _conn()
     try:
         cur = _dict_cur(conn)
-        cur.execute("INSERT INTO agent_message (role, text) VALUES ('owner', %s) RETURNING id, created_at",
-                    (text[:4000],))
+        channel = "watch" if payload.get("channel") == "watch" else "dashboard"
+        cur.execute("INSERT INTO agent_message (role, text, channel) VALUES ('owner', %s, %s) RETURNING id, created_at",
+                    (text[:4000], channel))
         row = cur.fetchone()
         conn.commit()
     finally:
@@ -1205,6 +1399,71 @@ def chat_history(after_id: int = 0, limit: int = 50):
                               AS waiting""")
         st = cur.fetchone()
         return {"messages": msgs, "thinking": st["busy"] or st["waiting"]}
+    finally:
+        conn.close()
+
+
+@router.get("/proposals")
+def list_proposals(status: str = "pending", limit: int = 20):
+    """Suggested changes to the owner's notes, with before/after text."""
+    conn = _conn()
+    try:
+        cur = _dict_cur(conn)
+        cur.execute("""
+            SELECT p.id, p.kind, p.tool, p.block_id, p.concept_id, p.summary, p.source, p.status, p.created_at,
+                   p.new_content, p.data, b.content AS current_content, b.concept_id AS block_concept_id,
+                   COALESCE(b.name, c.name, pc.name) AS title, np.name AS new_parent_name
+            FROM agent_proposal p
+            LEFT JOIN knowledge_blocks b ON b.id = p.block_id
+            LEFT JOIN knowledge_concepts c ON c.id = b.concept_id
+            LEFT JOIN knowledge_concepts pc ON pc.id = p.concept_id
+            LEFT JOIN knowledge_concepts np ON np.id = (p.data->>'new_parent_id')::int
+            WHERE p.status = %s ORDER BY p.created_at DESC LIMIT %s
+        """, (status, max(1, min(limit, 50))))
+        out = []
+        for r in cur.fetchall():
+            out.append({
+                "id": r["id"], "kind": r["kind"], "tool": r["tool"], "summary": r["summary"], "status": r["status"],
+                "created_at": r["created_at"].isoformat(), "title": r["title"],
+                "block_id": r["block_id"], "concept_id": r["block_concept_id"] or r["concept_id"],
+                "before": intel_cards.strip_notes(r["current_content"] or "") if r["kind"] == "block_edit" else None,
+                "after": intel_cards.strip_notes(r["new_content"] or "") if r["kind"] == "block_edit" else None,
+                "new_parent": r["new_parent_name"] if r["kind"] == "concept_move" else None,
+            })
+        return out
+    finally:
+        conn.close()
+
+
+@router.post("/proposals/{proposal_id}/accept")
+def accept(proposal_id: int):
+    conn = _conn()
+    try:
+        cur = _dict_cur(conn)
+        action_id = accept_proposal(cur, proposal_id)
+        conn.commit()
+        return {"ok": True, "action_id": action_id}
+    except HTTPException as e:
+        if e.status_code == 409 and "changed" in str(e.detail):
+            conn.commit()  # keep the 'stale' status
+        else:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+@router.post("/proposals/{proposal_id}/reject")
+def reject(proposal_id: int):
+    conn = _conn()
+    try:
+        cur = _dict_cur(conn)
+        reject_proposal(cur, proposal_id)
+        conn.commit()
+        return {"ok": True}
+    except HTTPException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 

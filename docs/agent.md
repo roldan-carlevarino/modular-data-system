@@ -2,6 +2,11 @@
 
 An autonomous agent that watches the dashboard and improves your knowledge base on its own.
 
+**It never edits your notes on its own.** Changes to an existing Intel block (completions, rewrites,
+link fixes, small patches) and moves in the concept tree become **proposals** you accept or reject
+(Home › Agent › 📝). Everything else — reminders, tasks, calendar blocks, new concepts and the first
+note of an empty concept (marked with a `🤖` post-it) — it does directly, and you can undo it.
+
 It has two modes:
 
 - **Brain mode** (default when `OPENAI_API_KEY` is set, `AGENT_BRAIN=1`): an LLM decides what to do.
@@ -12,7 +17,8 @@ It has two modes:
 The agent is always on. A session starts when:
 
 - **You do something** — saving/creating a block or concept, reviewing cards, finishing a pomodoro,
-  changing the calendar, ticking a task. Routers call `agent_events.emit()`; once you have been idle
+  changing the calendar, ticking a task, adding a Library item/note or changing its status, finishing a
+  math session, changing a job application, starting a gym session, logging weight or sleep/stress. Routers call `agent_events.emit()`; once you have been idle
   for `AGENT_REACTION_DELAY_MIN` (default 2) a short *events* session runs, at most once every
   `AGENT_MIN_REACTIVE_GAP_MIN` (default 5). The model receives a summary of what you just did.
 - **You write to it** — Home › Agent › 💬 opens a chat; the message starts a session right away (or
@@ -33,11 +39,27 @@ loop — up to `AGENT_MAX_STEPS` (20) tool calls — until it calls `finish`:
 
 | Read | Write (at most `AGENT_MAX_WRITES_PER_SESSION` = 6 per session, `AGENT_MAX_ACTIONS_PER_DAY` = 30 per day) |
 |---|---|
-| `search_notes`, `read_concept`, `read_block`, `concept_tree` | `patch_block` — exact small edit (find/replace once, can't remove > 20 %) |
-| `list_issues` (detector findings) | `request_writing` — complete / rewrite / create, written by the Mac with the model's instructions |
-| `review_stats` (due, retention, weakest concepts) | `create_concept`, `move_concept` |
-| `schedule` (calendar + tasks), `focus_stats` (pomodoro per project) | `create_reminder` (max 5 open), `create_task`, `create_calendar_event` (no overlaps) |
-| `library`, `welfare_today` | `remember` / `forget` (its long-term memory, max 40 entries) |
+| `search_notes`, `read_concept`, `read_block`, `concept_tree` | `patch_block` — **proposes** an exact small edit (find/replace once, can't remove > 20 %) |
+| `list_issues` (detector findings) | `request_writing` — complete / rewrite (→ **proposal**) / create (direct), written by the Mac with the model's instructions |
+| `review_stats` (due, retention, weakest concepts) | `create_concept`; `move_concept` (→ **proposal**) |
+| `schedule` (calendar + tasks), `focus_stats` (pomodoro per project), `projects` | `create_reminder` (max 5 open), `create_task`, `create_calendar_event` (no overlaps) |
+| `library` (search/status), `read_library_item` (summary, your notes, highlights) | `link_concept_project` (metadata only) |
+| `search_sources` (Knowledge Engine chunks, to ground what it writes) | `remember` / `forget` (its long-term memory, max 40 entries) |
+| `welfare_today`, `health` (gym, water, weight, sleep/stress, menu) | `reply` (chat) |
+| `math_stats` (trend + weakest operations), `careers` (applications, deadlines, top opportunities + gaps, skills), `news` (RSS) | |
+
+Module reads degrade gracefully: if a module's tables don't exist in a deployment, the tool returns
+`unavailable` instead of failing the session.
+
+### Proposals
+
+`agent_proposal` stores the suggested new text and a hash of the block when it was proposed. In the
+review modal you see a line diff and **Accept** (applied without a post-it, logged as an action you
+can still ↶ undo) or **Reject**. If you edit the block meanwhile the proposal becomes `stale` and
+can't be accepted; a new proposal for the same block supersedes the old one. At most 10 are pending.
+Rejected proposals are shown to the model (so it doesn't repeat them) and rejecting the same tool 3
+times in 30 days pauses it, like undos. API: `GET /agent/proposals?status=pending`,
+`POST /agent/proposals/{id}/accept|reject`.
 
 ### Guidelines and allowed actions (Home › Agent › ⚙)
 
@@ -81,7 +103,8 @@ minutes after startup; `POST /agent/run` forces one):
 2. **Rule actions** run immediately; **writing tasks** are queued (`agent_task`) for the local
    knowledge worker, which runs them with `AGENT_MODEL` on Ollama. Local only: if the Mac is off,
    writing waits (rules and reminders keep working).
-3. The backend **validates** the LLM output and applies it automatically:
+3. The backend **validates** the LLM output and turns it into a proposal (a first note for an empty
+   concept is added directly):
    confidence ≥ 0.6; completions must keep ≥ 70 % of the existing lines and not get shorter;
    rewrites must keep ≥ 60 % of the length and every `$$…$$` formula.
 
@@ -89,7 +112,8 @@ minutes after startup; `POST /agent/run` forces one):
 
 - At most `AGENT_MAX_EDITS_PER_DAY` (default 10) writing tasks per day.
 - Never touches a block you edited in the last 24 h, nor a block it rewrote in the last 7 days.
-- Every edited/created block gets a post-it `🤖 Agent: …`; your own post-its are kept.
+- Existing blocks are only changed through proposals you accept; blocks it creates get a post-it
+  `🤖 Agent: …`; your own post-its are kept.
 - Brain actions (concepts, moves, tasks, calendar events, reminders) are undoable too; created concepts
   can only be undone while they are still empty.
 - Every change is in `agent_action` with what is needed to undo it, and block snapshots (yours and
@@ -103,8 +127,13 @@ minutes after startup; `POST /agent/run` forces one):
 
 - **Home › Agent** panel (first slide of the bottom-left carousel, which stops while hovered):
   reminders (✓ done / ✕ dismiss) and the last 7 days of changes (↶ undo, click to open in Intel).
-- **T-Watch** lock screen: one amber line `AI: …` with the newest reminder or today's edit count,
-  refreshed every 5 min (battery saver) and lighting the screen when it changes.
+- **T-Watch** lock screen: one amber line `AI: …` with the newest reminder, pending proposals or
+  today's edit count, refreshed every 5 min (battery saver) and lighting the screen when it changes.
+- **T-Watch › Agent** (menu tile): three canned questions ("What should I do now?", "Quiz me…", "How is
+  my day going?") sent as `POST /agent/chat {text, channel: "watch"}`; the model answers in ≤ 200
+  plain characters and the watch polls `GET /agent/watch/reply` every 3 s (up to ~90 s).
+- **Voice** (`agents/voice`, `VOICE_TARGET=agent`): spoken questions go to the agent the same way
+  (`/agent/watch/reply?after_id=&raw=true`).
 
 ## API (`/agent`, authenticated)
 
@@ -112,6 +141,9 @@ minutes after startup; `POST /agent/run` forces one):
 |---|---|---|
 | GET | `/briefing` | Reminders, recent actions, queue and worker status, paused kinds |
 | GET | `/watch` | `{text, reminders, edits_today}` — ASCII, no quotes (watch parser) |
+| GET | `/watch/reply` | `{status: thinking\|done\|none, text}` — answer to the latest watch message |
+| GET | `/proposals` | Proposed note changes with before/after |
+| POST | `/proposals/{id}/accept\|reject` | Resolve a proposal |
 | POST | `/actions/{id}/undo` | Undo a change |
 | POST | `/reminders/{id}` | `{status: done\|dismissed}` |
 | POST | `/run` | Run a cycle now |

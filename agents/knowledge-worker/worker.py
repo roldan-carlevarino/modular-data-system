@@ -883,7 +883,9 @@ def process_agent(session):
                           json={"output": out, "model": AGENT_MODEL}, timeout=120)
         rr.raise_for_status()
         res = rr.json()
-        print(f"[agent {task_id}] " + ("applied" if res.get("applied") else f"not applied: {res.get('reason')}"))
+        outcome = "applied" if res.get("applied") else "proposed to the owner" if res.get("proposed") \
+            else f"not applied: {res.get('reason')}"
+        print(f"[agent {task_id}] {outcome}")
     except JobInterrupted:
         print(f"[agent {task_id}] preempted by voice -> released back to queue")
         try:

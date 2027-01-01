@@ -50,7 +50,7 @@ class AgentIntegrationTests(unittest.TestCase):
         cls._patch.start()
         conn = real_connect(url)
         cur = conn.cursor()
-        cur.execute("""DROP TABLE IF EXISTS agent_task, agent_reminder, agent_action, agent_finding,
+        cur.execute("""DROP TABLE IF EXISTS agent_proposal, agent_task, agent_reminder, agent_action, agent_finding,
                        knowledge_block_revision, knowledge_card_gen, knowledge_worker_heartbeat,
                        pomodoro_focus_log CASCADE""")
         cur.execute(BASE_SCHEMA)
@@ -83,6 +83,13 @@ class AgentIntegrationTests(unittest.TestCase):
         self.db.commit()
         return rows
 
+    def propose(self, block_id, content):
+        from routers import agent
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        pid = agent.propose_block_edit(cur, block_id, content, "test", "rewrite", "llm")
+        self.db.commit()
+        return pid
+
     def block(self, concept_id, content):
         return self.ok(self.c.post("/knowledge/block/new", json={
             "concept_id": concept_id, "block_type": "definition", "content": content}))["id"]
@@ -108,16 +115,26 @@ class AgentIntegrationTests(unittest.TestCase):
         self.assertTrue({"block_todo", "concept_empty", "broken_link", "undocumented_project"} <= kinds)
         self.assertGreaterEqual(res["queued"], 1)
 
-        # Rule actions: the typo link is fixed, the unknown one becomes a reminder.
-        content = self.sql("SELECT content FROM knowledge_blocks WHERE id = %s", links)[0][0]
-        self.assertIn("[[Varianza]]", content)
-        self.assertIn("[[Curtosis]]", content)
+        # Rule actions: the typo link fix is only PROPOSED (notes are never edited on the
+        # agent's own), the unknown one becomes a reminder.
+        self.assertIn("[[Varianze]]", self.sql("SELECT content FROM knowledge_blocks WHERE id = %s", links)[0][0])
         brief = self.ok(c.get("/agent/briefing"))
+        self.assertEqual(brief["pending_proposals"], 1)
         texts = " ".join(r["text"] for r in brief["reminders"])
         self.assertIn("[[Curtosis]]", texts)
         self.assertIn("Tesis", texts)
+        [prop] = self.ok(c.get("/agent/proposals"))
+        self.assertEqual((prop["tool"], prop["block_id"]), ("fix_link", links))
+        self.assertIn("[[Varianze]]", prop["before"])
+        self.assertIn("[[Varianza]]", prop["after"])
+        self.ok(c.post(f"/agent/proposals/{prop['id']}/accept"))
+        content = self.sql("SELECT content FROM knowledge_blocks WHERE id = %s", links)[0][0]
+        self.assertIn("[[Varianza]]", content)
+        self.assertIn("[[Curtosis]]", content)
+        self.assertNotIn("🤖", content)
         self.assertEqual(self.sql("SELECT source FROM knowledge_block_revision WHERE block_id = %s ORDER BY id DESC LIMIT 1",
                                   links)[0][0], "agent")
+        self.ok(c.post(f"/agent/proposals/{prop['id']}/accept"), 409)
         # Recently edited block was not queued.
         queued = {r[0] for r in self.sql("""SELECT f.kind FROM agent_task t JOIN agent_finding f ON f.id = t.finding_id""")}
         self.assertNotIn("block_todo", queued)
@@ -159,9 +176,14 @@ class AgentIntegrationTests(unittest.TestCase):
                 "content": "# Varianza\nMide la dispersión de $X$.\n## Fórmula\n$$\\mathrm{Var}(X)=E[(X-\\mu)^2]$$\n"
                            "## Ejemplo\nUn dado justo: $\\mathrm{Var}=35/12$."}
         r = self.ok(c.post(f"/agent/worker/tasks/{task['id']}/result", json={"output": good}))
-        self.assertTrue(r["applied"])
+        self.assertFalse(r["applied"])
+        self.assertTrue(r["proposed"])
+        self.assertIn("TODO: ejemplo con dados", self.sql("SELECT content FROM knowledge_blocks WHERE id = %s", todo)[0][0])
+        [prop] = [p for p in self.ok(c.get("/agent/proposals")) if p["block_id"] == todo]
+        self.assertIn("35/12", prop["after"])
+        self.assertEqual(prop["summary"], "Filled formula and example")
+        r = self.ok(c.post(f"/agent/proposals/{prop['id']}/accept"))
         after = self.sql("SELECT content FROM knowledge_blocks WHERE id = %s", todo)[0][0]
-        self.assertIn("🤖 Agent: Filled formula and example", after)
         self.assertIn("35/12", after)
         self.ok(c.post(f"/agent/actions/{r['action_id']}/undo"))
         self.assertIn("TODO: ejemplo con dados", self.sql("SELECT content FROM knowledge_blocks WHERE id = %s", todo)[0][0])
@@ -216,13 +238,31 @@ class AgentIntegrationTests(unittest.TestCase):
         self.assertEqual(r["reason"], "block changed since claim")
         self.assertIn("Nota nueva del usuario.", self.sql("SELECT content FROM knowledge_blocks WHERE id = %s", todo)[0][0])
 
-        # Later (grace over) it's applied even though the block has cards, and undo works.
+        # Later (grace over) it becomes a proposal. If the user edits the note meanwhile the
+        # proposal goes stale and can't be accepted; a rejected one is remembered.
         self.sql("UPDATE knowledge_block_revision SET created_at = NOW() - INTERVAL '2 days'")
         self.ok(c.post("/agent/run"))
         task = self.ok(c.post("/agent/worker/claim", json={"worker_id": "mac"}))["task"]
         out["content"] += "\nNota nueva del usuario."
         r = self.ok(c.post(f"/agent/worker/tasks/{task['id']}/result", json={"output": out}))
-        self.assertTrue(r["applied"], r)
+        self.assertTrue(r["proposed"], r)
+        current = self.sql("SELECT content FROM knowledge_blocks WHERE id = %s", todo)[0][0]
+        self.ok(c.put(f"/knowledge/block/{todo}", json={"content": current + " "}))
+        self.ok(c.post(f"/agent/proposals/{r['proposal_id']}/accept"), 409)
+        self.assertEqual(self.sql("SELECT status FROM agent_proposal WHERE id = %s", r["proposal_id"])[0][0], "stale")
+        self.ok(c.put(f"/knowledge/block/{todo}", json={"content": current}))
+        self.sql("UPDATE knowledge_block_revision SET created_at = NOW() - INTERVAL '2 days'")
+        self.sql("UPDATE agent_finding SET status = 'open' WHERE subject_id = %s AND kind = 'block_todo'", todo)
+        self.sql("DELETE FROM agent_task")
+        self.ok(c.post("/agent/run"))
+        task = self.ok(c.post("/agent/worker/claim", json={"worker_id": "mac"}))["task"]
+        r = self.ok(c.post(f"/agent/worker/tasks/{task['id']}/result", json={"output": out}))
+        self.ok(c.post(f"/agent/proposals/{r['proposal_id']}/reject"))
+        self.ok(c.post(f"/agent/proposals/{r['proposal_id']}/reject"), 404)
+        self.assertEqual(self.sql("SELECT status FROM agent_finding WHERE subject_id = %s AND kind = 'block_todo'",
+                                  todo)[0][0], "dismissed")
+        self.assertEqual(self.ok(c.get("/agent/proposals", params={"status": "rejected"}))[0]["id"], r["proposal_id"])
+        r = self.ok(c.post(f"/agent/proposals/{self.propose(todo, out['content'])}/accept"))
         self.ok(c.post(f"/agent/actions/{r['action_id']}/undo"))
         self.assertIn("TODO fórmula de Shannon", self.sql("SELECT content FROM knowledge_blocks WHERE id = %s", todo)[0][0])
 

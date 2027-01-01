@@ -96,6 +96,7 @@ def migrate():
             )
         """)
         cur.execute("ALTER TABLE agent_session ADD COLUMN IF NOT EXISTS trigger TEXT")
+        cur.execute("ALTER TABLE agent_message ADD COLUMN IF NOT EXISTS channel TEXT NOT NULL DEFAULT 'dashboard'")
         cur.execute("""
             CREATE TABLE IF NOT EXISTS agent_settings (
                 id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
@@ -162,20 +163,35 @@ TOOLS = [
     _fn("schedule", "Calendar events and today's tasks for the next days.", {"days": I}),
     _fn("focus_stats", "Pomodoro focus hours per project and how many Intel blocks document each one.",
         {"days": I}),
-    _fn("library", "Recently added/updated Library items (papers, books...).", {"limit": I}),
+    _fn("library", "Library items (papers, books, courses...): recent ones, or search by text / filter by "
+        "status (e.g. reading, done, to_read).", {"query": S, "status": S, "limit": I}),
+    _fn("read_library_item", "A Library item with its summary, the owner's reading notes, highlights and tags.",
+        {"item_id": I}, ["item_id"]),
+    _fn("search_sources", "Full-text search over ingested source documents (Knowledge Engine chunks: papers, "
+        "PDFs...). Use it to ground what you write in real sources.", {"query": S, "limit": I}, ["query"]),
     _fn("welfare_today", "Today's Welfare Index breakdown (water, exercise, nutrition, mental, study, memory).", {}),
-    _fn("patch_block", "Small, exact edit of a block: replace ONE occurrence of `find` with `replace` "
-        "(e.g. fix a link, add a sentence). For anything longer use request_writing.",
+    _fn("health", "Recent health data: gym sessions, water, weight, sleep/stress journal and today's menu.",
+        {"days": I}),
+    _fn("math_stats", "Mental-math trainer: recent sessions (score/min trend) and weakest operations.", {}),
+    _fn("careers", "Job search: active applications (status, deadlines, last activity), best unreviewed "
+        "opportunities by fit (with skill gaps) and the owner's profile skills.", {}),
+    _fn("projects", "Active projects with recent focus hours and how many Intel concepts are linked to each.", {}),
+    _fn("news", "Top-ranked RSS articles (ml, markets, quant, politics).", {"category": S, "limit": I}),
+    _fn("patch_block", "PROPOSE a small, exact edit of one of the owner's notes: replace ONE occurrence of "
+        "`find` with `replace` (e.g. fix a link, add a sentence). It is NOT applied: the owner reviews the "
+        "proposal. For anything longer use request_writing.",
         {"block_id": I, "find": S, "replace": S, "reason": S}, ["block_id", "find", "replace", "reason"]),
-    _fn("request_writing", "Ask the local writer model to write long content: 'complete' an unfinished "
-        "block, 'rewrite' a block to be clearer, or 'create' the first block of a concept. Give precise "
-        "instructions. It runs on the owner's Mac and is applied automatically if it passes validation.",
+    _fn("request_writing", "Ask the local writer model (owner's Mac) to write long content with your precise "
+        "instructions: 'complete' or 'rewrite' an existing note -> becomes a PROPOSAL the owner reviews; "
+        "'create' the first note of an empty concept -> added directly, marked as written by you.",
         {"kind": {"type": "string", "enum": ["complete", "rewrite", "create"]}, "block_id": I,
          "concept_id": I, "instructions": S}, ["kind", "instructions"]),
     _fn("create_concept", "Create a new (empty) concept under a parent. Follow with request_writing(create).",
         {"name": S, "parent_id": I, "reason": S}, ["name", "reason"]),
-    _fn("move_concept", "Move a concept under a new parent (null = top level) to improve the tree.",
+    _fn("move_concept", "PROPOSE moving a concept under a new parent (null = top level); the owner reviews it.",
         {"concept_id": I, "new_parent_id": I, "reason": S}, ["concept_id", "reason"]),
+    _fn("link_concept_project", "Link an Intel concept to a project (metadata only, does not touch the notes).",
+        {"concept_id": I, "project_id": I}, ["concept_id", "project_id"]),
     _fn("create_reminder", "Show the owner a short reminder (Home + watch). Keep it actionable, max 120 chars.",
         {"text": S, "block_id": I, "concept_id": I}, ["text"]),
     _fn("create_task", "Add a one-off task to the owner's daily tasks.",
@@ -192,7 +208,7 @@ TOOLS = [
     _fn("finish", "End the session with a one-sentence summary of what you did and why.", {"summary": S}, ["summary"]),
 ]
 WRITE_TOOLS = {"patch_block", "request_writing", "create_concept", "move_concept", "create_reminder",
-               "create_task", "create_calendar_event"}
+               "create_task", "create_calendar_event", "link_concept_project"}
 # Tools the owner can switch off from the dashboard (finish is always available).
 TOGGLEABLE_TOOLS = [t["function"]["name"] for t in TOOLS if t["function"]["name"] not in ("finish", "reply")]
 
@@ -269,11 +285,17 @@ def tools_for(cur):
 # fixed so limits and tool mechanics can't be overridden by what he writes.
 DEFAULT_GUIDELINES = """Mission: help Rodrigo learn and retain knowledge and keep his system healthy.
 
+His Intel notes are his personal study notes: read them freely, but only propose changes to them when it
+is clearly worth it. He decides on every edit.
+
 Priorities:
 - Knowledge he is forgetting (weak concepts, cards he keeps failing).
 - Unfinished notes on topics he is studying right now.
 - Projects he works on (pomodoro) without documenting what he learns.
-- Upcoming deadlines and exams in his calendar.
+- Upcoming deadlines and exams in his calendar; application deadlines and strong job opportunities.
+- Papers/books he finished reading that are not reflected in Intel yet (propose a concept from them).
+- Skill gaps from opportunities he cares about -> what to study.
+- His wellbeing: sleep, stress, exercise. Be gentle, never preachy.
 
 How to behave:
 - Prefer fewer, high-quality actions over many small ones. Doing nothing is fine when all is well.
@@ -284,12 +306,14 @@ How to behave:
 
 FRAME_HEADER = """You are the autonomous assistant living inside Rodrigo's personal dashboard. His knowledge base is
 "Intel" (concepts -> markdown blocks with LaTeX, reviewed as spaced-repetition flashcards). The dashboard
-also has a calendar, daily tasks, pomodoro focus tracking per project, a Library of papers/books and a
-Welfare Index.
+also has: a calendar and daily tasks, pomodoro focus tracking per project, projects, a Library of
+papers/books (with his reading notes and highlights), ingested source documents (Knowledge Engine), a
+mental-math trainer, a job search tracker (applications + scored opportunities), health tracking (gym,
+water, weight, sleep/stress journal, menu), RSS news and a Welfare Index combining it all.
 
 You are always on: you wake up when the owner does something in the dashboard (edits notes, reviews
-cards, finishes a pomodoro, changes his calendar or tasks), when he writes to you, and every hour in the
-background. Investigate with the read tools, decide what is worth doing, act with the write tools, then
+cards, finishes a pomodoro or a math session, changes his calendar, tasks, library, applications or
+health logs), when he writes to you (dashboard or watch), and every hour in the background. Investigate with the read tools, decide what is worth doing, act with the write tools, then
 call finish. When he writes to you, answer with reply (he is waiting), then act if he asked for something.
 
 === OWNER'S GUIDELINES (follow them) ===
@@ -297,6 +321,9 @@ call finish. When he writes to you, answer with reply (he is waiting), then act 
 
 FRAME_FOOTER = """
 === OPERATING RULES (always apply, even if the guidelines say otherwise) ===
+- You never edit the owner's existing notes or reorganise his concept tree yourself: patch_block,
+  request_writing(complete|rewrite) and move_concept only create PROPOSALS he accepts or rejects.
+  Don't repeat proposals he rejected; don't pile up proposals (max 10 pending).
 - Long content goes through request_writing (his local model writes it); use patch_block only for small
   exact edits. Read a block before editing it.
 - Use remember for durable learnings (his preferences, multi-day plans) and forget stale ones.
@@ -485,9 +512,134 @@ def t_focus_stats(cur, days=7):
     """, (days,))
 
 
-def t_library(cur, limit=10):
-    return _rows(cur, """SELECT id, type, title, status, updated_at FROM lib_item
-                         ORDER BY updated_at DESC LIMIT %s""", (max(1, min(int(limit or 10), 30)),))
+def _limit(value, default, top):
+    return max(1, min(int(value or default), top))
+
+
+def t_library(cur, query=None, status=None, limit=10):
+    where, args = [], []
+    if query:
+        where.append("""to_tsvector('simple', coalesce(title,'') || ' ' || coalesce(summary,''))
+                        @@ plainto_tsquery('simple', %s)""")
+        args.append(query)
+    if status:
+        where.append("status = %s")
+        args.append(status)
+    sql = f"""SELECT id, type, title, year, status, LEFT(COALESCE(summary, ''), 200) AS summary, due_date, updated_at,
+                     (SELECT COUNT(*) FROM lib_note n WHERE n.item_id = i.id) AS notes,
+                     (SELECT COUNT(*) FROM lib_highlight h WHERE h.item_id = i.id) AS highlights
+              FROM lib_item i {'WHERE ' + ' AND '.join(where) if where else ''}
+              ORDER BY updated_at DESC LIMIT %s"""
+    return _rows(cur, sql, (*args, _limit(limit, 10, 30)))
+
+
+def t_read_library_item(cur, item_id):
+    item = _one(cur, """SELECT id, type, title, year, status, authors, primary_url, summary, start_date, due_date,
+                               added_at, updated_at FROM lib_item WHERE id = %s""", (item_id,))
+    if not item:
+        raise ToolError("library item not found")
+    item["summary"] = _clip(item["summary"], 2000)
+    item["notes"] = [_clip(r["body_md"], 1500) for r in _rows(cur, """
+        SELECT body_md FROM lib_note WHERE item_id = %s ORDER BY updated_at DESC LIMIT 10""", (item_id,))]
+    item["highlights"] = _rows(cur, """SELECT locator, LEFT(quote, 400) AS quote, comment FROM lib_highlight
+                                       WHERE item_id = %s ORDER BY created_at LIMIT 30""", (item_id,))
+    item["tags"] = [r["tag"] for r in _rows(cur, "SELECT tag FROM lib_tag WHERE item_id = %s", (item_id,))]
+    return item
+
+
+def t_search_sources(cur, query, limit=6):
+    rows = _rows(cur, """
+        SELECT c.document_id, d.title, c.ord, c.text,
+               ts_rank(to_tsvector('english', c.text), plainto_tsquery('english', %s)) AS rank
+        FROM kn_chunk c JOIN kn_document d ON d.id = c.document_id
+        WHERE to_tsvector('english', c.text) @@ plainto_tsquery('english', %s)
+        ORDER BY rank DESC LIMIT %s""", (query, query, _limit(limit, 6, 12)))
+    return [{"document_id": r["document_id"], "title": r["title"], "chunk": r["ord"],
+             "text": _clip(r["text"], 700)} for r in rows]
+
+
+def _safe_rows(cur, sql, args=()):
+    """Read from a module whose tables may not exist in this deployment."""
+    cur.execute("SAVEPOINT safe_read")
+    try:
+        rows = _rows(cur, sql, args)
+        cur.execute("RELEASE SAVEPOINT safe_read")
+        return rows
+    except psycopg2.Error as e:
+        cur.execute("ROLLBACK TO SAVEPOINT safe_read")
+        return [{"unavailable": str(e).splitlines()[0]}]
+
+
+def t_health(cur, days=7):
+    days = _limit(days, 7, 30)
+    since = local_today() - timedelta(days=days)
+    return {
+        "gym_sessions": _safe_rows(cur, """
+            SELECT s.date, r.routine, s.duration_minutes, s.feeling, LEFT(COALESCE(s.notes, ''), 120) AS notes
+            FROM gym_log_session s LEFT JOIN gym_routine r ON r.id = s.routine_id
+            WHERE s.date >= %s ORDER BY s.date DESC""", (since,)),
+        "water_ml": _safe_rows(cur, "SELECT date, water FROM water_day WHERE date >= %s ORDER BY date DESC", (since,)),
+        "weight_kg": _safe_rows(cur, """SELECT DISTINCT ON (date) date, weight FROM weight_log
+                                        WHERE date >= %s ORDER BY date DESC, created_at DESC""",
+                                (local_today() - timedelta(days=max(days, 30)),)),
+        "sleep_stress_journal": _safe_rows(cur, """
+            SELECT date, sleep_hours, stress, LEFT(COALESCE(journal_note, ''), 200) AS journal
+            FROM mental_log WHERE date >= %s ORDER BY date DESC""", (since,)),
+        "menu_today": [r["name"] for r in _safe_rows(cur, """
+            SELECT name FROM calories_menu WHERE weekday = %s ORDER BY occurrence""",
+            (local_today().weekday(),)) if "name" in r],
+    }
+
+
+def t_math_stats(cur):
+    return {
+        "sessions": _safe_rows(cur, """SELECT started_at, duration_s, correct, wrong, score_per_min
+                                       FROM math_session ORDER BY started_at DESC LIMIT 10"""),
+        "weak_pairs": _safe_rows(cur, """
+            SELECT op, a_value, b_value, COUNT(*) AS attempts,
+                   ROUND(AVG(CASE WHEN is_correct THEN 0 ELSE 1 END)::numeric, 2) AS error_rate,
+                   ROUND(AVG(latency_ms)) AS avg_ms
+            FROM math_attempt WHERE ts > NOW() - INTERVAL '60 days'
+            GROUP BY op, a_value, b_value HAVING COUNT(*) >= 3
+            ORDER BY error_rate DESC, avg_ms DESC LIMIT 10"""),
+    }
+
+
+def t_careers(cur):
+    return {
+        "applications": _safe_rows(cur, """
+            SELECT a.id, a.company, a.role, a.type, a.status, a.deadline, a.applied_at,
+                   (SELECT MAX(occurred_at) FROM career_event e WHERE e.application_id = a.id) AS last_event
+            FROM career_application a
+            WHERE a.status NOT IN ('rejected', 'withdrawn', 'archived', 'closed', 'declined')
+            ORDER BY a.deadline NULLS LAST, a.updated_at DESC LIMIT 20"""),
+        "top_opportunities": _safe_rows(cur, """
+            SELECT id, title, company, location, fit_score, LEFT(COALESCE(fit_reason, ''), 200) AS fit_reason,
+                   LEFT(COALESCE(gaps, ''), 200) AS gaps, url
+            FROM career_opportunity
+            WHERE score_status = 'scored' AND promoted_application_id IS NULL AND fit_score IS NOT NULL
+            ORDER BY fit_score DESC, created_at DESC LIMIT 8"""),
+        "profile": _safe_rows(cur, "SELECT headline, skills, interests FROM career_profile WHERE id = 1"),
+    }
+
+
+def t_projects(cur):
+    return _safe_rows(cur, """
+        SELECT p.id, p.name, p.type, p.path, LEFT(COALESCE(p.description, ''), 160) AS description,
+               (SELECT ROUND(SUM(EXTRACT(EPOCH FROM (COALESCE(f.finished, f.started) - f.started)) / 3600)::numeric, 1)
+                FROM pomodoro_focus_log f
+                WHERE f.ref_type <> 'manual' AND f.ref_id = p.id AND f.started > NOW() - INTERVAL '14 days') AS focus_hours_14d,
+               (SELECT COUNT(*) FROM knowledge_concept_projects kp WHERE kp.project_id = p.id) AS linked_concepts
+        FROM projects_path p WHERE p.status = 'active' ORDER BY focus_hours_14d DESC NULLS LAST, p.path LIMIT 30""")
+
+
+def t_news(cur, category=None, limit=8):
+    limit = _limit(limit, 8, 20)
+    if category:
+        return _safe_rows(cur, """SELECT title, link, top_category, created_at FROM rss_articles
+                                  WHERE top_category = %s ORDER BY category_rank LIMIT %s""", (category, limit))
+    return _safe_rows(cur, """SELECT title, link, top_category, created_at FROM rss_articles
+                              WHERE global_rank IS NOT NULL ORDER BY global_rank LIMIT %s""", (limit,))
 
 
 def t_welfare_today(cur):
@@ -510,6 +662,16 @@ def _log(cur, tool, summary, undo, stype=None, sid=None):
     return cur.fetchone()["id"]
 
 
+def _proposal(fn, *args, **kwargs):
+    try:
+        pid = fn(*args, **kwargs)
+    except ValueError as e:
+        raise ToolError(str(e))
+    if pid is None:
+        raise ToolError("the proposal would not change anything")
+    return {"ok": True, "proposal_id": pid, "note": "proposal created; the owner will accept or reject it"}
+
+
 def t_patch_block(cur, block_id, find, replace, reason):
     if not find or len(find) > 2000 or len(replace or "") > 2000:
         raise ToolError("find must be 1-2000 chars and replace at most 2000 chars")
@@ -525,11 +687,8 @@ def t_patch_block(cur, block_id, find, replace, reason):
     new_body = body.replace(find, replace or "", 1)
     if len(new_body) < 0.8 * len(body):
         raise ToolError("patch removes too much text; use request_writing(rewrite) instead")
-    action_id = agent._apply_block_edit(cur, block_id, new_body, f"Agent: {reason}", None, "patch_block", "brain",
-                                        LLM_MODEL, summary=f"Agent: {reason}")
-    cur.execute("UPDATE agent_action SET finding_kind = 'patch_block', subject_type = 'block', subject_id = %s "
-                "WHERE id = %s", (block_id, action_id))
-    return {"ok": True, "action_id": action_id}
+    return _proposal(agent.propose_block_edit, cur, block_id, new_body, reason, "patch_block", "brain",
+                     model=LLM_MODEL)
 
 
 def t_request_writing(cur, kind, instructions, block_id=None, concept_id=None):
@@ -564,7 +723,8 @@ def t_request_writing(cur, kind, instructions, block_id=None, concept_id=None):
     cur.execute("INSERT INTO agent_task (finding_id, kind, instructions) VALUES (%s, %s, %s) RETURNING id",
                 (finding_id, kind, instructions[:1500]))
     return {"ok": True, "task_id": cur.fetchone()["id"],
-            "note": "queued for the local writer; it will be applied automatically if valid"}
+            "note": "queued for the local writer; if valid, complete/rewrite become a proposal for the "
+                    "owner and create adds the note"}
 
 
 def t_create_concept(cur, name, reason, parent_id=None):
@@ -598,9 +758,23 @@ def t_move_concept(cur, concept_id, reason, new_parent_id=None):
             SELECT 1 AS x FROM d WHERE id = %s""", (concept_id, new_parent_id))
         if cycle:
             raise ToolError("cannot move a concept under itself or its descendants")
-    cur.execute("UPDATE knowledge_concepts SET parent_concept_id = %s WHERE id = %s", (new_parent_id, concept_id))
-    action_id = _log(cur, "move_concept", f"Agent: moved «{c['name']}» — {reason}",
-                     {"type": "concept_move", "concept_id": concept_id, "old_parent_id": c["parent_concept_id"]},
+    if c["parent_concept_id"] == new_parent_id:
+        raise ToolError("the concept is already there")
+    return _proposal(agent.propose_concept_move, cur, concept_id, new_parent_id,
+                     f"Move «{c['name']}»: {reason}", "brain", LLM_MODEL)
+
+
+def t_link_concept_project(cur, concept_id, project_id):
+    c = _one(cur, "SELECT name FROM knowledge_concepts WHERE id = %s", (concept_id,))
+    p = _one(cur, "SELECT name FROM projects WHERE id = %s", (project_id,))
+    if not c or not p:
+        raise ToolError("concept or project not found")
+    cur.execute("""INSERT INTO knowledge_concept_projects (concept_id, project_id) VALUES (%s, %s)
+                   ON CONFLICT DO NOTHING""", (concept_id, project_id))
+    if not cur.rowcount:
+        raise ToolError("already linked")
+    action_id = _log(cur, "link_concept_project", f"Linked «{c['name']}» to project {p['name']}",
+                     {"type": "concept_project_link", "concept_id": concept_id, "project_id": project_id},
                      "concept", concept_id)
     return {"ok": True, "action_id": action_id}
 
@@ -726,6 +900,9 @@ HANDLERS = {
     "search_notes": t_search_notes, "read_concept": t_read_concept, "read_block": t_read_block,
     "concept_tree": t_concept_tree, "list_issues": t_list_issues, "review_stats": t_review_stats,
     "schedule": t_schedule, "focus_stats": t_focus_stats, "library": t_library, "welfare_today": t_welfare_today,
+    "read_library_item": t_read_library_item, "search_sources": t_search_sources, "health": t_health,
+    "math_stats": t_math_stats, "careers": t_careers, "projects": t_projects, "news": t_news,
+    "link_concept_project": t_link_concept_project,
     "patch_block": t_patch_block, "request_writing": t_request_writing, "create_concept": t_create_concept,
     "move_concept": t_move_concept, "create_reminder": t_create_reminder, "create_task": t_create_task,
     "create_calendar_event": t_create_calendar_event, "remember": t_remember, "forget": t_forget,
@@ -748,6 +925,9 @@ def undo(cur, undo_data):
     elif kind == "task_create":
         cur.execute("DELETE FROM task_occurrences WHERE task_id = %s", (undo_data["task_id"],))
         cur.execute("DELETE FROM task WHERE id = %s", (undo_data["task_id"],))
+    elif kind == "concept_project_link":
+        cur.execute("DELETE FROM knowledge_concept_projects WHERE concept_id = %s AND project_id = %s",
+                    (undo_data["concept_id"], undo_data["project_id"]))
     elif kind == "calendar_create":
         cur.execute("DELETE FROM calendar_item WHERE id = %s", (undo_data["item_id"],))
     else:
@@ -811,6 +991,12 @@ def situation(cur):
         SELECT text FROM agent_reminder WHERE status = 'dismissed' AND resolved_at > NOW() - INTERVAL '30 days'
         ORDER BY resolved_at DESC LIMIT 10""")]
     out["open_reminders"] = [r["text"] for r in _rows(cur, "SELECT text FROM agent_reminder WHERE status = 'open'")]
+    out["proposals_waiting_for_owner"] = _rows(cur, """
+        SELECT id, tool, block_id, concept_id, summary, created_at FROM agent_proposal
+        WHERE status = 'pending' ORDER BY created_at DESC LIMIT 10""")
+    out["proposals_rejected_last_30d"] = _rows(cur, """
+        SELECT tool, block_id, concept_id, summary FROM agent_proposal
+        WHERE status = 'rejected' AND resolved_at > NOW() - INTERVAL '30 days' ORDER BY resolved_at DESC LIMIT 10""")
     out["writing_queue"] = _one(cur, """SELECT COUNT(*) FILTER (WHERE status = 'pending') AS pending,
                                               COUNT(*) FILTER (WHERE status = 'in_progress') AS running
                                        FROM agent_task""")
@@ -850,6 +1036,10 @@ def summarize_events(events):
         out["calendar_changes"] = by["calendar_changed"][:10]
     if "task_checked" in by:
         out["tasks_completed"] = sum(1 for d in by["task_checked"] if d.get("completed"))
+    known = {"block_saved", "concept_created", "card_reviewed", "focus_finished", "calendar_changed", "task_checked"}
+    for kind, items in by.items():
+        if kind not in known:
+            out.setdefault("other_activity", {})[kind] = items[-5:]
     return out
 
 
@@ -921,7 +1111,7 @@ def _run_session(force, trigger):
                        RETURNING kind, data, created_at""", (session_id,))
         events = cur.fetchall()
         cur.execute("""UPDATE agent_message SET status = 'seen', session_id = %s
-                       WHERE role = 'owner' AND status = 'pending' RETURNING id, text, created_at""", (session_id,))
+                       WHERE role = 'owner' AND status = 'pending' RETURNING id, text, channel, created_at""", (session_id,))
         inbox = sorted(cur.fetchall(), key=lambda m: m["id"])
         conn.commit()
         _ctx.update(session_id=session_id, trigger="chat" if inbox else trigger, replies=0)
@@ -938,7 +1128,9 @@ def _run_session(force, trigger):
             wake.append("WHAT THE OWNER JUST DID:\n" + json.dumps(ev, default=_jsonable, ensure_ascii=False))
         if inbox:
             wake.append("NEW MESSAGES FROM THE OWNER (he is waiting; answer with reply):\n"
-                        + "\n".join(f"- {m['text']}" for m in inbox))
+                        + "\n".join(f"- {m['text']}" + (" [from his watch: reply in max 200 chars, plain text, "
+                                                         "no markdown/emoji]" if m.get("channel") == "watch" else "")
+                                     for m in inbox))
         messages.append({"role": "user", "content": "\n\n".join(wake)})
         conn.commit()
         budget = {"writes": 0}

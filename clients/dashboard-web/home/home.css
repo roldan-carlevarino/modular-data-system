@@ -608,3 +608,17 @@
 }
 
 
+
+/* Agent proposals (diff review) */
+.agent-proposal { border: 1px solid var(--border-color, #333); border-radius: 8px; padding: 10px; margin-bottom: 12px; }
+.agent-proposal__head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.agent-proposal__title { font-weight: 600; }
+.agent-proposal__summary { margin: 6px 0; font-size: 0.9em; opacity: 0.85; }
+.agent-proposal__diff { font-family: ui-monospace, monospace; font-size: 0.8em; max-height: 320px; overflow: auto;
+  background: rgba(127, 127, 127, 0.08); border-radius: 6px; padding: 6px; }
+.agent-proposal__line { white-space: pre-wrap; word-break: break-word; }
+.agent-proposal__line.is-add { background: rgba(46, 160, 67, 0.2); }
+.agent-proposal__line.is-del { background: rgba(248, 81, 73, 0.2); text-decoration: line-through; opacity: 0.8; }
+.agent-proposal__line.is-skip { opacity: 0.5; font-style: italic; }
+.agent-proposal__actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.agent-proposal__actions button { padding: 0.4rem 0.9rem; font-size: 0.82rem; }

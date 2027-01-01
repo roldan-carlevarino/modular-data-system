@@ -105,6 +105,8 @@ def add_new_weight(payload: WeightEventPayload):
             (today, weight),
         )
 
+        from agent_events import emit as emit_agent_event
+        emit_agent_event(cur, "weight_logged", {"weight": float(weight)})
         conn.commit()
 
         return {

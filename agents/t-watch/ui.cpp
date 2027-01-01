@@ -60,6 +60,7 @@ static lv_obj_t *create_gym_screen();
 static lv_obj_t *create_shopping_screen();
 static lv_obj_t *create_pomodoro_screen();
 static lv_obj_t *create_settings_screen();
+static lv_obj_t *create_agent_screen();
 static void refresh_lock_calendar_notification(bool force = false);
 static void refresh_lock_water_notification(bool force = false);
 static void refresh_lock_agent_notification(bool force = false);
@@ -1674,6 +1675,127 @@ static lv_obj_t *create_pomodoro_screen() {
     return screen;
 }
 
+// ============== AGENT SCREEN ==============
+// Canned questions to the dashboard agent (POST /agent/chat with channel=watch);
+// the answer is polled from /agent/watch/reply (short plain-ASCII text).
+static const char *AGENT_QUESTIONS[] = {
+    "What should I do now?",
+    "Quiz me on something I am forgetting",
+    "How is my day going?",
+};
+static lv_obj_t *agent_answer_label = nullptr;
+static lv_timer_t *agent_poll_timer = nullptr;
+static int agent_poll_count = 0;
+static const int AGENT_POLL_MS = 3000;
+static const int AGENT_POLL_MAX = 30; // ~90 s
+
+static void agent_stop_poll() {
+    if (agent_poll_timer) {
+        lv_timer_del(agent_poll_timer);
+        agent_poll_timer = nullptr;
+    }
+}
+
+static void agent_poll_cb(lv_timer_t *timer) {
+    LV_UNUSED(timer);
+    if (!agent_answer_label) {
+        agent_stop_poll();
+        return;
+    }
+    const String payload = get_agent_watch_reply_json();
+    const String status = json_get_string_value(payload, "status");
+    if (status == "done") {
+        lv_label_set_text(agent_answer_label, json_get_string_value(payload, "text").c_str());
+        agent_stop_poll();
+    } else if (++agent_poll_count >= AGENT_POLL_MAX) {
+        lv_label_set_text(agent_answer_label, "No answer yet. Check the dashboard later.");
+        agent_stop_poll();
+    }
+}
+
+static void agent_question_event(lv_event_t *e) {
+    mark_user_activity();
+    const char *question = static_cast<const char *>(lv_event_get_user_data(e));
+    if (!question || !agent_answer_label) return;
+    lv_label_set_text(agent_answer_label, "Thinking...");
+    lv_refr_now(NULL);
+    if (!send_agent_watch_message(question)) {
+        lv_label_set_text(agent_answer_label, ("Error: " + get_last_api_error()).c_str());
+        return;
+    }
+    agent_poll_count = 0;
+    agent_stop_poll();
+    agent_poll_timer = lv_timer_create(agent_poll_cb, AGENT_POLL_MS, NULL);
+}
+
+static void agent_screen_deleted(lv_event_t *e) {
+    LV_UNUSED(e);
+    agent_stop_poll();
+    agent_answer_label = nullptr;
+}
+
+static lv_obj_t *create_agent_screen() {
+    lv_obj_t *screen = lv_obj_create(NULL);
+    lv_obj_set_style_pad_all(screen, 8, 0);
+    lv_obj_set_style_bg_color(screen, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(screen, 0, 0);
+    lv_obj_add_event_cb(screen, global_touch_event, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(screen, agent_screen_deleted, LV_EVENT_DELETE, NULL);
+
+    lv_obj_t *title = lv_label_create(screen);
+    lv_label_set_text(title, LV_SYMBOL_BELL " Agent");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_color(title, lv_palette_lighten(LV_PALETTE_GREY, 2), 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 0);
+
+    for (size_t i = 0; i < sizeof(AGENT_QUESTIONS) / sizeof(AGENT_QUESTIONS[0]); ++i) {
+        lv_obj_t *btn = lv_btn_create(screen);
+        lv_obj_set_size(btn, lv_pct(100), 30);
+        lv_obj_align(btn, LV_ALIGN_TOP_MID, 0, 26 + static_cast<lv_coord_t>(i) * 34);
+        lv_obj_set_style_radius(btn, 10, 0);
+        lv_obj_set_style_bg_color(btn, lv_palette_darken(LV_PALETTE_GREY, 4), 0);
+        lv_obj_set_style_bg_opa(btn, LV_OPA_70, 0);
+        lv_obj_set_style_border_color(btn, lv_palette_darken(LV_PALETTE_GREY, 2), 0);
+        lv_obj_set_style_border_width(btn, 1, 0);
+        lv_obj_add_event_cb(btn, agent_question_event, LV_EVENT_CLICKED, const_cast<char *>(AGENT_QUESTIONS[i]));
+        lv_obj_t *label = lv_label_create(btn);
+        lv_label_set_text(label, AGENT_QUESTIONS[i]);
+        lv_obj_set_style_text_font(label, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(label, lv_palette_lighten(LV_PALETTE_GREY, 1), 0);
+        lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+        lv_obj_set_width(label, lv_pct(100));
+        lv_obj_center(label);
+    }
+
+    lv_obj_t *answer_box = lv_obj_create(screen);
+    lv_obj_set_size(answer_box, lv_pct(100), 66);
+    lv_obj_align(answer_box, LV_ALIGN_TOP_MID, 0, 130);
+    lv_obj_set_style_bg_color(answer_box, lv_color_black(), 0);
+    lv_obj_set_style_border_color(answer_box, lv_palette_darken(LV_PALETTE_GREY, 3), 0);
+    lv_obj_set_style_border_width(answer_box, 1, 0);
+    lv_obj_set_style_pad_all(answer_box, 4, 0);
+    agent_answer_label = lv_label_create(answer_box);
+    lv_label_set_long_mode(agent_answer_label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(agent_answer_label, lv_pct(100));
+    lv_obj_set_style_text_font(agent_answer_label, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(agent_answer_label, lv_palette_lighten(LV_PALETTE_AMBER, 2), 0);
+    lv_label_set_text(agent_answer_label, "Tap a question.");
+
+    lv_obj_t *back_btn = lv_btn_create(screen);
+    lv_obj_set_size(back_btn, 70, 22);
+    lv_obj_align(back_btn, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_radius(back_btn, 10, 0);
+    lv_obj_set_style_bg_color(back_btn, lv_palette_darken(LV_PALETTE_GREY, 4), 0);
+    lv_obj_add_event_cb(back_btn, load_main_screen, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *back_label = lv_label_create(back_btn);
+    lv_label_set_text(back_label, "Back");
+    lv_obj_set_style_text_color(back_label, lv_palette_lighten(LV_PALETTE_GREY, 1), 0);
+    lv_obj_center(back_label);
+
+    return screen;
+}
+
 // ============== SETTINGS SCREEN ==============
 static int settings_brightness = DEVICE_MAX_BRIGHTNESS_LEVEL;
 static lv_obj_t *settings_brightness_slider = nullptr;
@@ -2033,6 +2155,8 @@ static void module_open_event(lv_event_t *e) {
         module_screen = create_pomodoro_screen();
     } else if (module_title && strcmp(module_title, "Settings") == 0) {
         module_screen = create_settings_screen();
+    } else if (module_title && strcmp(module_title, "Agent") == 0) {
+        module_screen = create_agent_screen();
     } else {
         module_screen = create_module_screen(module_title ? module_title : "Module");
     }
@@ -2088,7 +2212,8 @@ void init_ui() {
         {"Water", LV_SYMBOL_TINT},
         {"Calories", LV_SYMBOL_BATTERY_FULL},
         {"Trading", "$"},
-        {"Settings", LV_SYMBOL_SETTINGS}
+        {"Settings", LV_SYMBOL_SETTINGS},
+        {"Agent", LV_SYMBOL_BELL}
     };
 
     main_screen = lv_obj_create(NULL);
@@ -2105,7 +2230,7 @@ void init_ui() {
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 0);
 
     static lv_coord_t columns[] = {LV_GRID_FR(1), LV_GRID_FR(1), LV_GRID_FR(1), LV_GRID_TEMPLATE_LAST};
-    static lv_coord_t rows[] = {LV_GRID_FR(1), LV_GRID_FR(1), LV_GRID_FR(1), LV_GRID_TEMPLATE_LAST};
+    static lv_coord_t rows[] = {LV_GRID_FR(1), LV_GRID_FR(1), LV_GRID_FR(1), LV_GRID_FR(1), LV_GRID_TEMPLATE_LAST};
 
     lv_obj_t *grid = lv_obj_create(main_screen);
     lv_obj_set_size(grid, lv_pct(100), 196);

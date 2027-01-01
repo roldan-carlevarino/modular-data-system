@@ -44,7 +44,7 @@ class AgentBrainTests(unittest.TestCase):
         cls._patch.start()
         conn = real_connect(url)
         cur = conn.cursor()
-        cur.execute("""DROP TABLE IF EXISTS agent_settings, agent_guidelines_history,
+        cur.execute("""DROP TABLE IF EXISTS agent_event, agent_message, agent_settings, agent_guidelines_history,
                        agent_session_step, agent_session, agent_memory, agent_task,
                        agent_reminder, agent_action, agent_finding, knowledge_block_revision, knowledge_card_gen,
                        knowledge_worker_heartbeat, pomodoro_focus_log, task_occurrences, task,
@@ -225,6 +225,72 @@ class AgentBrainTests(unittest.TestCase):
         st = self.ok(c.put("/agent/settings", json={"reset": True, "disabled_tools": []}))
         self.assertFalse(st["custom"])
         self.assertEqual(st["disabled_tools"], [])
+
+    def test_reacts_to_activity_after_idle_delay(self):
+        from datetime import datetime, timezone
+        c = self.c
+        self.sql("UPDATE agent_event SET session_id = 0 WHERE session_id IS NULL")
+        cid = self.ok(c.post("/knowledge/concepts/new", json={"name": "Reactivo"}))["id"]
+        bid = self.ok(c.post("/knowledge/block/new", json={"concept_id": cid, "block_type": "definition",
+                                                            "content": "# Markov\nCadenas sin memoria."}))["id"]
+        self.ok(c.put(f"/knowledge/block/{bid}", json={"content": "# Markov\nCadenas sin memoria. TODO ejemplo"}))
+        kinds = [r[0] for r in self.sql("SELECT kind FROM agent_event WHERE session_id IS NULL ORDER BY id")]
+        self.assertEqual(kinds, ["concept_created", "block_saved", "block_saved"])
+
+        llm = ScriptedLLM([{"content": None, "tool_calls": [call("finish", summary="Saw the Markov edit.")]}])
+        with patch.object(agent_brain, "chat", llm):
+            now = datetime.now(timezone.utc)
+            self.assertIsNone(agent_brain.maybe_react(now))  # still inside the idle delay
+            res = agent_brain.maybe_react(now + agent_brain.REACTION_DELAY + timedelta(seconds=1))
+        self.assertEqual(res["status"], "done")
+        wake = llm.seen[0][2]["content"]
+        self.assertIn("WAKE-UP REASON: events", wake)
+        self.assertIn('"blocks_edited": [{"block_id": %d' % bid, wake)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM agent_event WHERE session_id IS NULL")[0][0], 0)
+
+        # New activity right away: the gap between reactive sessions is respected.
+        self.ok(c.put(f"/knowledge/block/{bid}", json={"content": "# Markov\nCadenas sin memoria. Ejemplo: el tiempo."}))
+        with patch.object(agent_brain, "chat", ScriptedLLM([])) as again:
+            later = datetime.now(timezone.utc) + agent_brain.REACTION_DELAY + timedelta(seconds=1)
+            self.assertIsNone(agent_brain.maybe_react(later))
+            self.assertEqual(again.seen, [])
+
+    @patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"})
+    def test_chat(self):
+        c = self.c
+        llm = ScriptedLLM([
+            {"content": None, "tool_calls": [call("reply", text="¡Hola! Te preparo un plan para Bayes.")]},
+            {"content": None, "tool_calls": [call("create_reminder", text="Plan Bayes: 20 min hoy"),
+                                             call("reply", text="Hecho: te he dejado un recordatorio.")]},
+            {"content": None, "tool_calls": [call("finish", summary="Answered the owner and planned Bayes.")]},
+        ])
+        self.sql("DELETE FROM agent_reminder")
+        with patch.object(agent_brain, "chat", llm):
+            sent = self.ok(c.post("/agent/chat", json={"text": "Ayúdame a preparar Bayes"}))
+        wake = llm.seen[0][2]["content"]
+        self.assertIn("WAKE-UP REASON: chat", wake)
+        self.assertIn("Ayúdame a preparar Bayes", wake)
+        hist = self.ok(c.get("/agent/chat", params={"after_id": sent["id"] - 1}))
+        self.assertEqual([m["role"] for m in hist["messages"]], ["owner", "agent", "agent"])
+        self.assertEqual(hist["messages"][0]["status"], "answered")
+        self.assertFalse(hist["thinking"])
+        self.assertEqual(self.ok(c.get("/agent/briefing"))["last_message"]["text"], "Hecho: te he dejado un recordatorio.")
+        self.ok(c.post("/agent/chat", json={"text": "  "}), 400)
+
+        # If the model never replies, the owner still gets an answer.
+        with patch.object(agent_brain, "chat", ScriptedLLM([{"content": None, "tool_calls": [
+                call("finish", summary="Nothing to do right now.")]}])):
+            sent = self.ok(c.post("/agent/chat", json={"text": "¿Qué tal todo?"}))
+        last = self.ok(c.get("/agent/chat", params={"after_id": sent["id"]}))["messages"]
+        self.assertEqual(last[-1]["text"], "Nothing to do right now.")
+
+        # Outside a chat, at most one unsolicited message per session.
+        with patch.object(agent_brain, "chat", ScriptedLLM([{"content": None, "tool_calls": [
+                call("reply", text="Aviso 1"), call("reply", text="Aviso 2"), call("finish", summary="x")]}])):
+            res = agent_brain.run_session(force=True)
+        steps = self.sql("SELECT result FROM agent_session_step WHERE session_id = %s AND tool = 'reply' ORDER BY n",
+                         res["session_id"])
+        self.assertIn("only one unsolicited", steps[1][0])
 
     def test_write_limit_per_session(self):
         calls = [call("create_reminder", text=f"Recordatorio {i}") for i in range(8)]

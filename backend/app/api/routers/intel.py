@@ -5,6 +5,7 @@ import json
 import tempfile
 from typing import List, Optional
 
+from agent_events import emit as emit_agent_event
 from routers.intel_review import sync_block_cards
 
 router = APIRouter(prefix="/knowledge", tags=["Knowledge"]) 
@@ -46,6 +47,7 @@ def _record_revision_safely(cur, block_id, content, name):
     except Exception as e:
         cur.execute("ROLLBACK TO SAVEPOINT block_rev")
         print(f"[intel] revision not recorded for block {block_id}: {e}")
+    emit_agent_event(cur, "block_saved", {"block_id": block_id, "title": name})
 
 
 def _sync_cards_safely(cur, block_id, content):
@@ -306,6 +308,7 @@ def create_concept(payload: dict):
                 VALUES (%s, %s)
             """, (concept_id, project_id))
 
+        emit_agent_event(cur, "concept_created", {"concept_id": concept_id, "name": name})
         conn.commit()
 
         return {"id": concept_id}

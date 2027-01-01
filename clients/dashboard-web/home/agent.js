@@ -194,6 +194,113 @@
     modal.querySelector('#agentGuidelines').focus();
   }
 
+  // ---------------------------------------------------------------
+  // Chat with the agent: it answers (and acts) in a session started right away.
+  // ---------------------------------------------------------------
+  let chat = null;
+  let chatLastId = 0;
+  let chatPoll = null;
+
+  function closeChat() {
+    if (chat) chat.style.display = 'none';
+    document.body.style.overflow = '';
+    clearInterval(chatPoll);
+    chatPoll = null;
+  }
+
+  function buildChat() {
+    chat = node('div', 'rel-overlay agent-chat');
+    chat.style.display = 'none';
+    chat.innerHTML = `
+      <div class="rel-modal healthcare-modal healthcare-modal--large agent-chat__modal" role="dialog"
+           aria-modal="true" aria-labelledby="agentChatTitle">
+        <div class="rel-header">
+          <span class="rel-title" id="agentChatTitle">Agent</span>
+          <button class="rel-close" type="button" aria-label="Close">&#x2715;</button>
+        </div>
+        <div class="agent-chat__log" data-role="log" aria-live="polite"></div>
+        <div class="agent-chat__thinking" data-role="thinking" hidden>🧠 thinking…</div>
+        <form class="agent-chat__form">
+          <textarea rows="2" placeholder="Ask or tell the agent something… (Enter to send)" aria-label="Message"></textarea>
+          <button type="submit" class="btn-primary">Send</button>
+        </form>
+      </div>`;
+    document.body.appendChild(chat);
+    chat.addEventListener('click', (e) => { if (e.target === chat) closeChat(); });
+    chat.querySelector('.rel-close').addEventListener('click', closeChat);
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && chat.style.display !== 'none') closeChat();
+    });
+    const form = chat.querySelector('form');
+    const input = form.querySelector('textarea');
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
+    });
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = '';
+      try {
+        await api.post('/agent/chat', { text });
+      } catch (err) {
+        appendMessages([{ id: 0, role: 'agent', text: `⚠ ${err.message || 'Could not send'}` }]);
+        return;
+      }
+      await pollChat();
+      startChatPoll();
+    });
+  }
+
+  function appendMessages(msgs) {
+    const log = chat.querySelector('[data-role="log"]');
+    msgs.forEach(m => {
+      const row = node('div', `agent-chat__msg agent-chat__msg--${m.role}`, m.text);
+      if (m.created_at) row.title = new Date(m.created_at).toLocaleString();
+      log.appendChild(row);
+      if (m.id) chatLastId = Math.max(chatLastId, m.id);
+    });
+    log.scrollTop = log.scrollHeight;
+  }
+
+  async function pollChat() {
+    try {
+      const res = await api.get('/agent/chat', { query: { after_id: chatLastId } });
+      const hadAgentReply = res.messages.some(m => m.role === 'agent');
+      appendMessages(res.messages);
+      chat.querySelector('[data-role="thinking"]').hidden = !res.thinking;
+      if (hadAgentReply) render();  // it may have acted: refresh the panel
+      if (!res.thinking && chatPoll) { clearInterval(chatPoll); chatPoll = null; }
+    } catch (_) { /* keep polling */ }
+  }
+
+  function startChatPoll() {
+    if (!chatPoll) chatPoll = setInterval(pollChat, 2500);
+  }
+
+  async function openChat() {
+    if (!chat) buildChat();
+    chat.style.display = 'flex';
+    document.body.style.overflow = 'hidden';
+    if (!chatLastId) {
+      chat.querySelector('[data-role="log"]').replaceChildren();
+      try {
+        const res = await api.get('/agent/chat', { query: { limit: 30 } });
+        appendMessages(res.messages);
+        if (!res.messages.length) {
+          appendMessages([{ role: 'agent', text: 'Hi! Ask me anything about your notes, reviews or plans, or tell me what to do.' }]);
+        }
+        chat.querySelector('[data-role="thinking"]').hidden = !res.thinking;
+        if (res.thinking) startChatPoll();
+      } catch (err) {
+        appendMessages([{ role: 'agent', text: `⚠ ${err.message || 'Could not load the conversation'}` }]);
+      }
+    } else {
+      await pollChat();
+    }
+    chat.querySelector('textarea').focus();
+  }
+
   async function render() {
     const root = document.getElementById('homeAgent');
     if (!root) return;
@@ -249,9 +356,10 @@
 
     if (!items.length) items.push(node('div', 'home-info-item', 'Nothing to report — Intel looks healthy.'));
     const statusRow = node('div', 'home-agent__status', status(b));
+    const talk = button('💬', 'Talk to the agent', openChat);
+    talk.classList.add('home-agent__gear');
     const gear = button('⚙', 'Agent guidelines and allowed actions', openSettings);
-    gear.classList.add('home-agent__gear');
-    statusRow.append(gear);
+    statusRow.append(talk, gear);
     const head = [statusRow];
     const s = b.last_session;
     if (s && (s.summary || s.error)) {
@@ -260,6 +368,12 @@
       const row = node('div', 'home-agent__thought', `🧠 ${text}`);
       row.title = `${s.steps} step(s), ${s.writes} action(s) · ${timeAgo(when)}`;
       head.push(row);
+    }
+    if (b.last_message) {
+      const msg = node('div', 'home-agent__message is-link', `💬 ${b.last_message.text}`);
+      msg.title = `${timeAgo(b.last_message.created_at)} — open the conversation`;
+      msg.addEventListener('click', openChat);
+      head.push(msg);
     }
     root.replaceChildren(...head, ...items);
   }
@@ -275,5 +389,5 @@
     if (typeof visibleInterval === 'function') visibleInterval(render, REFRESH_MS);
   });
 
-  window.homeAgent = { refresh: render, openSettings };
+  window.homeAgent = { refresh: render, openSettings, openChat };
 })();

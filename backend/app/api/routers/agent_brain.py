@@ -15,6 +15,7 @@ action the user undid 3 times in 30 days.
 import json
 import os
 import re
+import threading
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
 import psycopg2
@@ -33,6 +34,12 @@ MAX_ACTIONS_PER_DAY = int(os.getenv("AGENT_MAX_ACTIONS_PER_DAY", "30"))
 MAX_OPEN_REMINDERS = 5
 MAX_MEMORY = 40
 RESULT_CHARS = 6000
+REACTION_DELAY = timedelta(minutes=float(os.getenv("AGENT_REACTION_DELAY_MIN", "2")))
+MIN_REACTIVE_GAP = timedelta(minutes=float(os.getenv("AGENT_MIN_REACTIVE_GAP_MIN", "5")))
+MAX_PROACTIVE_MESSAGES_PER_DAY = 5
+
+_session_lock = threading.Lock()
+_ctx = {}  # per-session context for tools (one session at a time)
 
 
 def enabled():
@@ -68,6 +75,27 @@ def migrate():
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
         """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS agent_event (
+                id BIGSERIAL PRIMARY KEY,
+                kind TEXT NOT NULL,
+                data JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                session_id INTEGER
+            )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS agent_event_pending_idx ON agent_event(created_at) WHERE session_id IS NULL")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS agent_message (
+                id SERIAL PRIMARY KEY,
+                role TEXT NOT NULL,                     -- owner|agent
+                text TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending', -- owner: pending|seen|answered; agent: sent
+                session_id INTEGER,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        cur.execute("ALTER TABLE agent_session ADD COLUMN IF NOT EXISTS trigger TEXT")
         cur.execute("""
             CREATE TABLE IF NOT EXISTS agent_settings (
                 id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
@@ -158,12 +186,15 @@ TOOLS = [
     _fn("remember", "Save a note in your long-term memory (owner preferences, plans across sessions).",
         {"text": S}, ["text"]),
     _fn("forget", "Delete a memory entry that is obsolete.", {"memory_id": I}, ["memory_id"]),
+    _fn("reply", "Send a message to the owner (shown in the dashboard chat). Answer his questions/requests "
+        "with it; outside a conversation use it sparingly for something he should really know.",
+        {"text": S}, ["text"]),
     _fn("finish", "End the session with a one-sentence summary of what you did and why.", {"summary": S}, ["summary"]),
 ]
 WRITE_TOOLS = {"patch_block", "request_writing", "create_concept", "move_concept", "create_reminder",
                "create_task", "create_calendar_event"}
 # Tools the owner can switch off from the dashboard (finish is always available).
-TOGGLEABLE_TOOLS = [t["function"]["name"] for t in TOOLS if t["function"]["name"] != "finish"]
+TOGGLEABLE_TOOLS = [t["function"]["name"] for t in TOOLS if t["function"]["name"] not in ("finish", "reply")]
 
 
 def get_settings(cur):
@@ -256,8 +287,10 @@ FRAME_HEADER = """You are the autonomous assistant living inside Rodrigo's perso
 also has a calendar, daily tasks, pomodoro focus tracking per project, a Library of papers/books and a
 Welfare Index.
 
-You run every hour on your own. Nobody will answer you: investigate with the read tools, decide what is
-worth doing, act with the write tools, then call finish.
+You are always on: you wake up when the owner does something in the dashboard (edits notes, reviews
+cards, finishes a pomodoro, changes his calendar or tasks), when he writes to you, and every hour in the
+background. Investigate with the read tools, decide what is worth doing, act with the write tools, then
+call finish. When he writes to you, answer with reply (he is waiting), then act if he asked for something.
 
 === OWNER'S GUIDELINES (follow them) ===
 """
@@ -666,6 +699,24 @@ def t_remember(cur, text):
     return {"ok": True, "memory_id": cur.fetchone()["id"]}
 
 
+def t_reply(cur, text):
+    text = (text or "").strip()
+    if not text:
+        raise ToolError("empty message")
+    if _ctx.get("trigger") != "chat":
+        if _ctx.get("replies", 0) >= 1:
+            raise ToolError("only one unsolicited message per session")
+        sent = _one(cur, """SELECT COUNT(*) AS n FROM agent_message WHERE role = 'agent'
+                            AND created_at >= %s AND session_id IN (SELECT id FROM agent_session WHERE trigger <> 'chat')""",
+                    (agent._local_day_start(),))["n"]
+        if sent >= MAX_PROACTIVE_MESSAGES_PER_DAY:
+            raise ToolError("daily limit of unsolicited messages reached")
+    cur.execute("INSERT INTO agent_message (role, text, status, session_id) VALUES ('agent', %s, 'sent', %s) RETURNING id",
+                (text[:4000], _ctx.get("session_id")))
+    _ctx["replies"] = _ctx.get("replies", 0) + 1
+    return {"ok": True, "message_id": cur.fetchone()["id"]}
+
+
 def t_forget(cur, memory_id):
     cur.execute("DELETE FROM agent_memory WHERE id = %s", (memory_id,))
     return {"ok": bool(cur.rowcount)}
@@ -678,6 +729,7 @@ HANDLERS = {
     "patch_block": t_patch_block, "request_writing": t_request_writing, "create_concept": t_create_concept,
     "move_concept": t_move_concept, "create_reminder": t_create_reminder, "create_task": t_create_task,
     "create_calendar_event": t_create_calendar_event, "remember": t_remember, "forget": t_forget,
+    "reply": t_reply,
 }
 
 
@@ -766,6 +818,38 @@ def situation(cur):
                                               WHERE last_seen > NOW() - INTERVAL '10 minutes') AS online""")["online"]
     out["paused_actions"] = sorted(agent._paused_kinds(cur))
     out["memory"] = _rows(cur, "SELECT id, text FROM agent_memory ORDER BY id")
+    out["recent_conversation"] = list(reversed(_rows(cur, """
+        SELECT role, text, created_at FROM agent_message ORDER BY id DESC LIMIT 12""")))
+    return out
+
+
+def summarize_events(events):
+    """Compact view of what the owner just did."""
+    if not events:
+        return None
+    out = {"count": len(events), "since": min(e["created_at"] for e in events)}
+    by = {}
+    for e in events:
+        by.setdefault(e["kind"], []).append(e["data"] or {})
+    if "block_saved" in by:
+        seen = {}
+        for d in by["block_saved"]:
+            seen[d.get("block_id")] = d.get("title")
+        out["blocks_edited"] = [{"block_id": k, "title": v} for k, v in seen.items()][:15]
+    if "concept_created" in by:
+        out["concepts_created"] = by["concept_created"][:10]
+    if "card_reviewed" in by:
+        r = by["card_reviewed"]
+        out["reviews"] = {"cards": len(r), "forgotten": sum(1 for d in r if d.get("rating") == 1),
+                          "lapses": sum(1 for d in r if d.get("lapse")),
+                          "new_leeches": [d.get("block_id") for d in r if d.get("leech")],
+                          "blocks_with_forgotten_cards": sorted({d.get("block_id") for d in r if d.get("rating") == 1})[:15]}
+    if "focus_finished" in by:
+        out["pomodoros_finished"] = len(by["focus_finished"])
+    if "calendar_changed" in by:
+        out["calendar_changes"] = by["calendar_changed"][:10]
+    if "task_checked" in by:
+        out["tasks_completed"] = sum(1 for d in by["task_checked"] if d.get("completed"))
     return out
 
 
@@ -801,23 +885,46 @@ def _execute(cur, name, args, budget):
     return result
 
 
-def run_session(force=False):
-    """One autonomous session. Returns a summary dict."""
+def run_session(force=False, trigger="hourly"):
+    """One autonomous session (hourly | events | chat). Returns a summary dict."""
+    if not _session_lock.acquire(blocking=False):
+        return {"status": "busy"}
+    try:
+        return _run_session(force, trigger)
+    finally:
+        _ctx.clear()
+        _session_lock.release()
+
+
+def _run_session(force, trigger):
     conn = agent._conn()
     cur = agent._dict_cur(conn)
     try:
+        # Another API process may be mid-session.
+        if _one(cur, """SELECT 1 AS x FROM agent_session WHERE status = 'running'
+                        AND started_at > NOW() - INTERVAL '10 minutes'"""):
+            return {"status": "busy"}
         fp = _state_fingerprint(cur)
-        last = _one(cur, """SELECT fingerprint, started_at FROM agent_session
-                            WHERE status IN ('done', 'skipped') ORDER BY id DESC LIMIT 1""")
-        if not force and last and last["fingerprint"] == fp and \
-                datetime.now(timezone.utc) - last["started_at"] < FORCE_SESSION_EVERY:
-            cur.execute("INSERT INTO agent_session (status, fingerprint, finished_at, summary) "
-                        "VALUES ('skipped', %s, NOW(), 'Nothing changed')", (fp,))
-            conn.commit()
-            return {"status": "skipped"}
-        cur.execute("INSERT INTO agent_session (model, fingerprint) VALUES (%s, %s) RETURNING id", (LLM_MODEL, fp))
+        if trigger == "hourly":
+            last = _one(cur, """SELECT fingerprint, started_at FROM agent_session
+                                WHERE status IN ('done', 'skipped') ORDER BY id DESC LIMIT 1""")
+            if not force and last and last["fingerprint"] == fp and \
+                    datetime.now(timezone.utc) - last["started_at"] < FORCE_SESSION_EVERY:
+                cur.execute("INSERT INTO agent_session (status, fingerprint, finished_at, summary, trigger) "
+                            "VALUES ('skipped', %s, NOW(), 'Nothing changed', 'hourly')", (fp,))
+                conn.commit()
+                return {"status": "skipped"}
+        cur.execute("INSERT INTO agent_session (model, fingerprint, trigger) VALUES (%s, %s, %s) RETURNING id",
+                    (LLM_MODEL, fp, trigger))
         session_id = cur.fetchone()["id"]
+        cur.execute("""UPDATE agent_event SET session_id = %s WHERE session_id IS NULL
+                       RETURNING kind, data, created_at""", (session_id,))
+        events = cur.fetchall()
+        cur.execute("""UPDATE agent_message SET status = 'seen', session_id = %s
+                       WHERE role = 'owner' AND status = 'pending' RETURNING id, text, created_at""", (session_id,))
+        inbox = sorted(cur.fetchall(), key=lambda m: m["id"])
         conn.commit()
+        _ctx.update(session_id=session_id, trigger="chat" if inbox else trigger, replies=0)
 
         tools = tools_for(cur)
         messages = [
@@ -825,6 +932,14 @@ def run_session(force=False):
             {"role": "user", "content": "SITUATION REPORT:\n" + json.dumps(situation(cur), default=_jsonable,
                                                                              ensure_ascii=False)},
         ]
+        ev = summarize_events(events)
+        wake = [f"WAKE-UP REASON: {_ctx['trigger']}"]
+        if ev:
+            wake.append("WHAT THE OWNER JUST DID:\n" + json.dumps(ev, default=_jsonable, ensure_ascii=False))
+        if inbox:
+            wake.append("NEW MESSAGES FROM THE OWNER (he is waiting; answer with reply):\n"
+                        + "\n".join(f"- {m['text']}" for m in inbox))
+        messages.append({"role": "user", "content": "\n\n".join(wake)})
         conn.commit()
         budget = {"writes": 0}
         summary, steps, status, error = None, 0, "done", None
@@ -871,6 +986,13 @@ def run_session(force=False):
         except Exception as e:
             conn.rollback()
             status, error = "failed", str(e)[:1000]
+        if inbox and not _ctx.get("replies"):
+            # Never leave the owner without an answer.
+            fallback = summary or ("Sorry, I hit an error and couldn't finish." if error else "Done.")
+            cur.execute("INSERT INTO agent_message (role, text, status, session_id) VALUES ('agent', %s, 'sent', %s)",
+                        (fallback, session_id))
+        if inbox:
+            cur.execute("UPDATE agent_message SET status = 'answered' WHERE id = ANY(%s)", ([m["id"] for m in inbox],))
         cur.execute("""UPDATE agent_session SET finished_at = NOW(), status = %s, steps = %s, writes = %s,
                               summary = %s, error = %s WHERE id = %s""",
                     (status, steps, budget["writes"], summary, error, session_id))
@@ -879,6 +1001,27 @@ def run_session(force=False):
                 "summary": summary, "error": error}
     finally:
         conn.close()
+
+
+def maybe_react(now=None):
+    """Run a session now if the owner wrote (immediately) or was active and has
+    been idle for REACTION_DELAY (at most once per MIN_REACTIVE_GAP)."""
+    now = now or datetime.now(timezone.utc)
+    conn = agent._conn()
+    try:
+        cur = agent._dict_cur(conn)
+        chat = _one(cur, "SELECT COUNT(*) AS n FROM agent_message WHERE role = 'owner' AND status = 'pending'")["n"]
+        ev = _one(cur, "SELECT COUNT(*) AS n, MAX(created_at) AS last FROM agent_event WHERE session_id IS NULL")
+        last_reactive = _one(cur, """SELECT MAX(started_at) AS t FROM agent_session
+                                     WHERE trigger = 'events' AND status <> 'skipped'""")["t"]
+    finally:
+        conn.close()
+    if chat:
+        return run_session(trigger="chat")
+    if ev["n"] and now - ev["last"] >= REACTION_DELAY and \
+            (last_reactive is None or now - last_reactive >= MIN_REACTIVE_GAP):
+        return run_session(trigger="events")
+    return None
 
 
 def last_session(cur):

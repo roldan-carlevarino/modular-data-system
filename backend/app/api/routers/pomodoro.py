@@ -329,6 +329,8 @@ def end_pomodoro(payload: dict):
                 ON CONFLICT DO NOTHING
             """, (pomodoro_id, cont.get("ref_type"), cont.get("ref_id"), cont.get("weight", 1)))
 
+        from agent_events import emit as emit_agent_event
+        emit_agent_event(cur, "focus_finished", {"pomodoro_id": pomodoro_id})
         conn.commit()
         return {"ok": True}
     except HTTPException:

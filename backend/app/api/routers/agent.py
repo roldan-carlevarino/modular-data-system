@@ -24,7 +24,7 @@ from typing import Optional
 
 import psycopg2
 import psycopg2.extras
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Body, HTTPException
 
 import intel_cards
 from routers import intel_review
@@ -544,6 +544,9 @@ def scheduler_tick(now=None):
     from routers import agent_brain
     now = now or datetime.now(timezone.utc)
     if agent_brain.enabled():
+        reacted = agent_brain.maybe_react(now)
+        if reacted:
+            return reacted
         last = _scheduler.get("last_session")
         if last is not None and now - last < agent_brain.SESSION_EVERY:
             return None
@@ -558,7 +561,7 @@ def scheduler_tick(now=None):
     return run_cycle()
 
 
-def start_agent_loop(poll_sec=60, first_delay=120):
+def start_agent_loop(poll_sec=20, first_delay=120):
     if _scheduler["started"] or not AGENT_ENABLED:
         return
     _scheduler["started"] = True
@@ -1033,9 +1036,13 @@ def briefing(limit: int = 8):
                            "finished_at": s["finished_at"].isoformat() if s["finished_at"] else None}
         except psycopg2.Error:
             cur.execute("ROLLBACK TO SAVEPOINT brain_last")
+        cur.execute("""SELECT id, text, created_at FROM agent_message WHERE role = 'agent'
+                       AND created_at > NOW() - INTERVAL '1 day' ORDER BY id DESC LIMIT 1""")
+        last_msg = cur.fetchone()
         return {
             "mode": "brain" if agent_brain.enabled() else "rules",
             "last_session": session,
+            "last_message": {**last_msg, "created_at": last_msg["created_at"].isoformat()} if last_msg else None,
             "reminders": reminders,
             "actions": actions,
             "open_findings": counts["open"],
@@ -1157,6 +1164,47 @@ def restore_agent_guidelines(history_id: int):
     except HTTPException:
         conn.rollback()
         raise
+    finally:
+        conn.close()
+
+
+@router.post("/chat")
+def chat_send(background_tasks: BackgroundTasks, payload: dict = Body(...)):
+    """Write to the agent; it answers (and acts) in a session started right away."""
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        raise HTTPException(400, "Empty message")
+    from routers import agent_brain
+    if not agent_brain.enabled():
+        raise HTTPException(409, "The LLM agent is not enabled (needs OPENAI_API_KEY)")
+    conn = _conn()
+    try:
+        cur = _dict_cur(conn)
+        cur.execute("INSERT INTO agent_message (role, text) VALUES ('owner', %s) RETURNING id, created_at",
+                    (text[:4000],))
+        row = cur.fetchone()
+        conn.commit()
+    finally:
+        conn.close()
+    # If a session is already running, the scheduler picks the message up right after it.
+    background_tasks.add_task(agent_brain.maybe_react)
+    return {"id": row["id"], "created_at": row["created_at"].isoformat()}
+
+
+@router.get("/chat")
+def chat_history(after_id: int = 0, limit: int = 50):
+    conn = _conn()
+    try:
+        cur = _dict_cur(conn)
+        cur.execute("""SELECT id, role, text, status, created_at FROM agent_message
+                       WHERE id > %s ORDER BY id DESC LIMIT %s""", (after_id, max(1, min(limit, 200))))
+        msgs = [{**m, "created_at": m["created_at"].isoformat()} for m in reversed(cur.fetchall())]
+        cur.execute("""SELECT EXISTS (SELECT 1 FROM agent_session WHERE status = 'running'
+                                      AND started_at > NOW() - INTERVAL '10 minutes') AS busy,
+                              EXISTS (SELECT 1 FROM agent_message WHERE role = 'owner' AND status IN ('pending', 'seen'))
+                              AS waiting""")
+        st = cur.fetchone()
+        return {"messages": msgs, "thinking": st["busy"] or st["waiting"]}
     finally:
         conn.close()
 

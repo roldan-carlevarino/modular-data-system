@@ -9,9 +9,22 @@ It has two modes:
 
 ## Brain mode (`routers/agent_brain.py`)
 
-Every `AGENT_SESSION_MINUTES` (default 60) a session starts. It is skipped when nothing changed since
-the last one (user edits, reviews, findings, reminders, actions, pomodoro, calendar), but runs at least
-every 6 h. The detectors below refresh their findings first; they are only *information* for the model.
+The agent is always on. A session starts when:
+
+- **You do something** — saving/creating a block or concept, reviewing cards, finishing a pomodoro,
+  changing the calendar, ticking a task. Routers call `agent_events.emit()`; once you have been idle
+  for `AGENT_REACTION_DELAY_MIN` (default 2) a short *events* session runs, at most once every
+  `AGENT_MIN_REACTIVE_GAP_MIN` (default 5). The model receives a summary of what you just did.
+- **You write to it** — Home › Agent › 💬 opens a chat; the message starts a session right away (or
+  right after the one running). It answers with the `reply` tool and can act in the same session; if
+  it never replies you still get its summary. Outside a chat it may message you proactively (max 1 per
+  session, 5 per day); its latest message shows in the Agent panel.
+- **Every `AGENT_SESSION_MINUTES`** (default 60) in the background — skipped when nothing changed since
+  the last one, but at least every 6 h. The detectors below refresh their findings first; they are only
+  *information* for the model.
+
+Only one session runs at a time (in-process lock + a `running` row check). The scheduler ticks every
+20 s. API: `POST /agent/chat {text}`, `GET /agent/chat?after_id=` (`{messages, thinking}`).
 
 The model (`AGENT_LLM_MODEL`, default `gpt-4.1-mini`) receives a situation report (issues by kind,
 blocks you edited recently, its own actions in the last 24 h, **what you undid or dismissed**, open

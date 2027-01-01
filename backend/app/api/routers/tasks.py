@@ -311,6 +311,8 @@ def update_task_today(payload: dict):
         if cur.rowcount == 0:
             raise HTTPException(404, "Task occurrence not found for today")
 
+        from agent_events import emit as emit_agent_event
+        emit_agent_event(cur, "task_checked", {"occurrences_id": occurrences_id, "completed": completed})
         conn.commit()
         return {"ok": True}
 

@@ -24,6 +24,7 @@ from fastapi import APIRouter, BackgroundTasks, Body, HTTPException, Query
 from fsrs import Card, Rating, Scheduler, State
 
 import intel_cards
+from agent_events import emit as emit_agent_event
 from routers.tz import LOCAL_TZ, LOCAL_TZ_NAME, local_now
 
 router = APIRouter(prefix="/knowledge", tags=["Knowledge Review"])
@@ -538,6 +539,8 @@ def grade_card(card_id: int, payload: dict = Body(...)):
                 WHERE b.id = %s AND pc.block_id = b.depends_on_block_id
                   AND pc.status = 'active' AND pc.reps > 0
             """, (now + timedelta(days=1), row["block_id"]))
+        emit_agent_event(cur, "card_reviewed", {"card_id": card_id, "block_id": row["block_id"], "rating": rating,
+                                                "lapse": lapse, "leech": status == "leech"})
         conn.commit()
         row.update(upd)
         row["status"] = status

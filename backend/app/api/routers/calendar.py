@@ -904,6 +904,9 @@ def upsert_slot_item(slot_id: int, payload: dict):
             )
             item_id = cur.fetchone()[0]
 
+        from agent_events import emit as emit_agent_event
+        emit_agent_event(cur, "calendar_changed", {"item_id": item_id, "title": title,
+                                                   "start": start_dt.isoformat() if start_dt else None})
         conn.commit()
         return {"ok": True, "slot_id": slot_id, "item_id": item_id}
 

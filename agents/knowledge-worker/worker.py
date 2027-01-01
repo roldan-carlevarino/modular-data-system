@@ -788,40 +788,9 @@ def process_discover(session):
 
 # ---------------------------------------------------------------------------
 # Intel flashcards: turn one knowledge block into a few active-recall Q/A
-# cards. The backend stores them as 'pending' until approved in the inbox.
+# cards. The backend stores them as 'pending' until approved in the inbox, and
+# processes the queue itself with OpenAI while this worker is offline.
 # ---------------------------------------------------------------------------
-
-CARDS_SYSTEM_PROMPT = (
-    "You write high-quality spaced-repetition flashcards from a study note. "
-    "Return STRICT JSON only, exactly this shape:\n"
-    '{"cards": [{"question": string, "answer": string}]}\n'
-    "Rules:\n"
-    "- Write in the SAME LANGUAGE as the note.\n"
-    "- One atomic fact per card (minimum information principle). Prefer "
-    "'why'/'how'/'when' questions and definitions over trivia.\n"
-    "- The question must be answerable without seeing the note; include the "
-    "needed context, but never the answer itself.\n"
-    "- Answers are short: one sentence or one formula.\n"
-    "- Keep math in LaTeX with $...$ (inline) or $$...$$ (display); copy "
-    "formulas exactly from the note.\n"
-    "- Only use information from the note. Do not invent facts.\n"
-    "- Do not repeat any of the EXISTING QUESTIONS.\n"
-    "- Output ONLY the JSON object."
-)
-
-
-def _build_cards_prompt(job):
-    existing = "\n".join(f"- {q[:200]}" for q in job.get("existing_prompts") or []) or "(none)"
-    content = (job.get("content") or "")[:6000]
-    return (
-        f"CONCEPT: {job.get('concept_name') or '(unknown)'}\n"
-        f"BLOCK: {job.get('block_title') or '(untitled)'} [{job.get('block_type') or 'note'}]\n\n"
-        f"EXISTING QUESTIONS (do not repeat):\n{existing}\n\n"
-        f"NOTE:\n{content}\n\n"
-        f"Write at most {job.get('max_cards') or 8} flashcards (fewer is fine for short "
-        "notes) and answer in JSON."
-    )
-
 
 def process_cards(session):
     """Claim one Intel card-generation job. Returns True if one was handled.
@@ -849,7 +818,8 @@ def process_cards(session):
     job_id = job["id"]
     print(f"[cards {job_id}] block {job.get('block_id')} {job.get('block_title')!r}")
     try:
-        out = _run_ollama_json(CARDS_SYSTEM_PROMPT, _build_cards_prompt(job), interrupt=INTERRUPT)
+        # The backend builds the prompt so Ollama and its OpenAI fallback match.
+        out = _run_ollama_json(job["system_prompt"], job["prompt"], interrupt=INTERRUPT)
         cards = out.get("cards") if isinstance(out, dict) else out
         rr = session.post(
             f"{API_BASE}/knowledge/review/worker/jobs/{job_id}/result",

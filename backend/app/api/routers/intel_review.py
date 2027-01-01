@@ -3,19 +3,21 @@
 Cards come from three sources:
   parsed  cloze / :::card syntax inside a block (synced on every block save)
   enroll  one whole-block recall card, opt-in per block or concept subtree
-  llm     suggested by the local knowledge worker (Ollama); start as 'pending'
-          until approved in the inbox
+  llm     suggested by the local knowledge worker (Ollama) or, when it's offline,
+          by OpenAI; start as 'pending' until approved in the inbox
 
 Statuses: active | pending | suspended | leech | orphaned (parsed card whose
 syntax was removed from the block; kept for history, revived if it returns).
 """
+import json
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 import psycopg2
 import psycopg2.extras
-from fastapi import APIRouter, Body, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Body, HTTPException, Query
 from fsrs import Card, Rating, Scheduler, State
 
 import intel_cards
@@ -28,6 +30,11 @@ REQUEUE_WINDOW = timedelta(minutes=20)
 JOB_LEASE_MINUTES = 15
 DAY_START_HOUR = 4
 MAX_LLM_CARDS = 8
+WORKER_OFFLINE_SEC = int(os.getenv("CARDS_WORKER_OFFLINE_SEC", "300"))
+OPENAI_CARDS_MODEL = os.getenv("CARDS_OPENAI_MODEL", "gpt-4o-mini")
+FALLBACK_WORKER_ID = "openai"
+DRAIN_MAX_JOBS = 25
+_drain_lock = threading.Lock()
 DEFAULT_SETTINGS = {"desired_retention": 0.9, "new_per_day": 10, "max_reviews": 200}
 CARD_COLS = ("id, block_id, card_key, kind, source, status, prompt_md, answer_md, "
              "state, step, stability, difficulty, due, last_review, reps, lapses")
@@ -111,6 +118,12 @@ def migrate():
             )
         """)
         cur.execute("INSERT INTO knowledge_review_settings (id) VALUES (1) ON CONFLICT DO NOTHING")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS knowledge_worker_heartbeat (
+                worker_id TEXT PRIMARY KEY,
+                last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
         conn.commit()
     finally:
         conn.close()
@@ -751,10 +764,159 @@ def delete_card(card_id: int):
         conn.close()
 
 
-# ---------- LLM generation (local knowledge worker) ----------
+# ---------- LLM generation ----------
+# Jobs are processed by the local knowledge worker (Ollama on the Mac). When it
+# hasn't polled for CARDS_WORKER_OFFLINE_SEC and OPENAI_API_KEY is set, the
+# backend drains the same queue itself with OpenAI.
+
+def _heartbeat(cur, worker_id):
+    cur.execute("""
+        INSERT INTO knowledge_worker_heartbeat (worker_id, last_seen) VALUES (%s, NOW())
+        ON CONFLICT (worker_id) DO UPDATE SET last_seen = NOW()
+    """, (worker_id,))
+
+
+def _local_worker_online(cur):
+    cur.execute("""
+        SELECT EXISTS (SELECT 1 FROM knowledge_worker_heartbeat
+                       WHERE last_seen > NOW() - make_interval(secs => %s))
+    """, (WORKER_OFFLINE_SEC,))
+    row = cur.fetchone()
+    return bool(row[0] if not isinstance(row, dict) else list(row.values())[0])
+
+
+def _use_openai_fallback(cur):
+    return bool(os.getenv("OPENAI_API_KEY")) and not _local_worker_online(cur)
+
+
+def _claim_job(cur, worker_id):
+    """Lease the next pending (or abandoned) job and build its prompt."""
+    cur.execute("""
+        WITH nxt AS (
+            SELECT id FROM knowledge_card_job
+            WHERE status = 'pending'
+               OR (status = 'in_progress' AND claimed_at < NOW() - make_interval(mins => %s))
+            ORDER BY id
+            FOR UPDATE SKIP LOCKED
+            LIMIT 1
+        )
+        UPDATE knowledge_card_job j
+        SET status = 'in_progress', worker_id = %s, attempts = j.attempts + 1, claimed_at = NOW()
+        FROM nxt WHERE j.id = nxt.id
+        RETURNING j.id, j.block_id
+    """, (JOB_LEASE_MINUTES, worker_id))
+    job = cur.fetchone()
+    if not job:
+        return None
+    cur.execute("""
+        SELECT b.content, b.name, b.block_type, c.name AS concept_name
+        FROM knowledge_blocks b JOIN knowledge_concepts c ON c.id = b.concept_id
+        WHERE b.id = %s
+    """, (job["block_id"],))
+    block = cur.fetchone()
+    cur.execute("SELECT prompt_md FROM knowledge_card WHERE block_id = %s", (job["block_id"],))
+    existing = [r["prompt_md"] for r in cur.fetchall()]
+    out = {
+        "id": job["id"],
+        "block_id": job["block_id"],
+        "concept_name": block["concept_name"],
+        "block_title": block["name"] or _title_of(block["content"] or ""),
+        "block_type": block["block_type"],
+        "content": intel_cards.render_cloze(intel_cards.strip_notes(block["content"] or "")),
+        "existing_prompts": existing[:40],
+        "max_cards": MAX_LLM_CARDS,
+    }
+    out["system_prompt"] = intel_cards.CARDS_SYSTEM_PROMPT
+    out["prompt"] = intel_cards.build_cards_prompt(out)
+    return out
+
+
+def _store_result(cur, job_id, raw_cards):
+    cur.execute("SELECT block_id FROM knowledge_card_job WHERE id = %s AND status = 'in_progress' FOR UPDATE",
+                (job_id,))
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(409, "Job is not in progress")
+    block_id = row["block_id"] if isinstance(row, dict) else row[0]
+    created = 0
+    for c in clean_llm_cards(raw_cards):
+        cur.execute("""
+            INSERT INTO knowledge_card (block_id, card_key, kind, source, status, prompt_md, answer_md, content_hash)
+            VALUES (%s, %s, 'qa', 'llm', 'pending', %s, %s, %s)
+            ON CONFLICT (block_id, card_key) DO NOTHING
+        """, (block_id, c["key"], c["question"], c["answer"],
+              intel_cards.content_hash(c["question"], c["answer"])))
+        created += cur.rowcount
+    cur.execute("""
+        UPDATE knowledge_card_job SET status = 'done', finished_at = NOW(), created_count = %s, error = NULL
+        WHERE id = %s
+    """, (created, job_id))
+    return created
+
+
+def _fail_job(job_id, error):
+    conn = _conn()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE knowledge_card_job SET status = 'failed', finished_at = NOW(), error = %s
+            WHERE id = %s AND status = 'in_progress'
+        """, (str(error or "unknown error")[:1000], job_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def openai_cards(system_prompt, prompt):
+    from openai import OpenAI
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"), timeout=90)
+    response = client.chat.completions.create(
+        model=OPENAI_CARDS_MODEL,
+        messages=[{"role": "system", "content": system_prompt},
+                  {"role": "user", "content": prompt}],
+        temperature=0.2,
+        response_format={"type": "json_object"},
+    )
+    return json.loads(response.choices[0].message.content or "{}")
+
+
+def drain_with_openai(max_jobs=DRAIN_MAX_JOBS):
+    """Process queued jobs with OpenAI while the local worker is offline.
+    Runs as a background task; stops as soon as the Mac comes back."""
+    if not _drain_lock.acquire(blocking=False):
+        return 0
+    done = 0
+    try:
+        while done < max_jobs:
+            conn = _conn()
+            try:
+                cur = _dict_cur(conn)
+                job = _claim_job(cur, FALLBACK_WORKER_ID) if _use_openai_fallback(cur) else None
+                conn.commit()
+            finally:
+                conn.close()
+            if not job:
+                break
+            try:
+                out = openai_cards(job["system_prompt"], job["prompt"])
+                cards = out.get("cards") if isinstance(out, dict) else out
+                conn = _conn()
+                try:
+                    _store_result(_dict_cur(conn), job["id"], cards)
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception as e:
+                print(f"[intel_review] OpenAI fallback failed for job {job['id']}: {e}")
+                _fail_job(job["id"], f"openai: {e}")
+            done += 1
+        return done
+    finally:
+        _drain_lock.release()
+
 
 @router.post("/cards/generate")
-def enqueue_generation(payload: dict = Body(...)):
+def enqueue_generation(background_tasks: BackgroundTasks, payload: dict = Body(...)):
     conn = _conn()
     try:
         cur = conn.cursor()
@@ -769,8 +931,12 @@ def enqueue_generation(payload: dict = Body(...)):
                 )
             """, (bid, bid))
             enqueued += cur.rowcount
+        fallback = _use_openai_fallback(cur)
         conn.commit()
-        return {"ok": True, "enqueued": enqueued, "blocks": len(ids)}
+        if fallback:
+            background_tasks.add_task(drain_with_openai)
+        return {"ok": True, "enqueued": enqueued, "blocks": len(ids),
+                "provider": "openai" if fallback else "local"}
     except HTTPException:
         raise
     except Exception as e:
@@ -781,7 +947,7 @@ def enqueue_generation(payload: dict = Body(...)):
 
 
 @router.get("/cards/jobs")
-def generation_jobs():
+def generation_jobs(background_tasks: BackgroundTasks):
     conn = _conn()
     try:
         cur = _dict_cur(conn)
@@ -800,7 +966,13 @@ def generation_jobs():
         """)
         failed = [{**r, "finished_at": r["finished_at"].isoformat() if r["finished_at"] else None}
                   for r in cur.fetchall()]
-        return {"counts": counts, "recent_failures": failed}
+        online = _local_worker_online(cur)
+        has_key = bool(os.getenv("OPENAI_API_KEY"))
+        # Jobs left behind when the Mac went offline are picked up here.
+        if not online and has_key and (counts.get("pending") or counts.get("in_progress")):
+            background_tasks.add_task(drain_with_openai)
+        return {"counts": counts, "recent_failures": failed,
+                "worker_online": online, "openai_fallback": has_key}
     except Exception as e:
         raise _err("Jobs failed", e)
     finally:
@@ -810,47 +982,17 @@ def generation_jobs():
 @router.post("/review/worker/claim")
 def worker_claim(payload: dict = Body(default={})):
     worker_id = str(payload.get("worker_id") or "worker")[:100]
+    if worker_id == FALLBACK_WORKER_ID:
+        raise HTTPException(400, "Reserved worker id")
     conn = _conn()
     try:
         cur = _dict_cur(conn)
-        cur.execute("""
-            WITH nxt AS (
-                SELECT id FROM knowledge_card_job
-                WHERE status = 'pending'
-                   OR (status = 'in_progress' AND claimed_at < NOW() - make_interval(mins => %s))
-                ORDER BY id
-                FOR UPDATE SKIP LOCKED
-                LIMIT 1
-            )
-            UPDATE knowledge_card_job j
-            SET status = 'in_progress', worker_id = %s, attempts = j.attempts + 1, claimed_at = NOW()
-            FROM nxt WHERE j.id = nxt.id
-            RETURNING j.id, j.block_id
-        """, (JOB_LEASE_MINUTES, worker_id))
-        job = cur.fetchone()
-        if not job:
-            conn.commit()
-            return {"job": None}
-        cur.execute("""
-            SELECT b.content, b.name, b.block_type, c.name AS concept_name
-            FROM knowledge_blocks b JOIN knowledge_concepts c ON c.id = b.concept_id
-            WHERE b.id = %s
-        """, (job["block_id"],))
-        block = cur.fetchone()
-        cur.execute("SELECT prompt_md FROM knowledge_card WHERE block_id = %s", (job["block_id"],))
-        existing = [r["prompt_md"] for r in cur.fetchall()]
+        _heartbeat(cur, worker_id)
+        job = _claim_job(cur, worker_id)
         conn.commit()
-        content = intel_cards.render_cloze(intel_cards.strip_notes(block["content"] or ""))
-        return {"job": {
-            "id": job["id"],
-            "block_id": job["block_id"],
-            "concept_name": block["concept_name"],
-            "block_title": block["name"] or _title_of(block["content"] or ""),
-            "block_type": block["block_type"],
-            "content": content,
-            "existing_prompts": existing[:40],
-            "max_cards": MAX_LLM_CARDS,
-        }}
+        return {"job": job}
+    except HTTPException:
+        raise
     except Exception as e:
         conn.rollback()
         raise _err("Claim failed", e)
@@ -859,7 +1001,7 @@ def worker_claim(payload: dict = Body(default={})):
 
 
 def clean_llm_cards(raw_cards, max_cards=MAX_LLM_CARDS):
-    """Validate worker output -> [{question, answer}] (deduped, bounded)."""
+    """Validate LLM output -> [{question, answer}] (deduped, bounded)."""
     out, seen = [], set()
     for c in raw_cards if isinstance(raw_cards, list) else []:
         if not isinstance(c, dict):
@@ -882,25 +1024,7 @@ def clean_llm_cards(raw_cards, max_cards=MAX_LLM_CARDS):
 def worker_result(job_id: int, payload: dict = Body(...)):
     conn = _conn()
     try:
-        cur = conn.cursor()
-        cur.execute("SELECT block_id FROM knowledge_card_job WHERE id = %s AND status = 'in_progress' FOR UPDATE",
-                    (job_id,))
-        row = cur.fetchone()
-        if not row:
-            raise HTTPException(409, "Job is not in progress")
-        created = 0
-        for c in clean_llm_cards(payload.get("cards")):
-            cur.execute("""
-                INSERT INTO knowledge_card (block_id, card_key, kind, source, status, prompt_md, answer_md, content_hash)
-                VALUES (%s, %s, 'qa', 'llm', 'pending', %s, %s, %s)
-                ON CONFLICT (block_id, card_key) DO NOTHING
-            """, (row[0], c["key"], c["question"], c["answer"],
-                  intel_cards.content_hash(c["question"], c["answer"])))
-            created += cur.rowcount
-        cur.execute("""
-            UPDATE knowledge_card_job SET status = 'done', finished_at = NOW(), created_count = %s, error = NULL
-            WHERE id = %s
-        """, (created, job_id))
+        created = _store_result(_dict_cur(conn), job_id, payload.get("cards"))
         conn.commit()
         return {"ok": True, "created": created}
     except HTTPException:
@@ -915,17 +1039,8 @@ def worker_result(job_id: int, payload: dict = Body(...)):
 
 @router.post("/review/worker/jobs/{job_id}/fail")
 def worker_fail(job_id: int, payload: dict = Body(default={})):
-    conn = _conn()
-    try:
-        cur = conn.cursor()
-        cur.execute("""
-            UPDATE knowledge_card_job SET status = 'failed', finished_at = NOW(), error = %s
-            WHERE id = %s AND status = 'in_progress'
-        """, (str(payload.get("error") or "unknown error")[:1000], job_id))
-        conn.commit()
-        return {"ok": True}
-    finally:
-        conn.close()
+    _fail_job(job_id, payload.get("error"))
+    return {"ok": True}
 
 
 @router.post("/review/worker/jobs/{job_id}/release")

@@ -142,6 +142,7 @@ class ReviewApiIntegrationTests(unittest.TestCase):
         self.assertEqual(res.status_code, code, res.text)
         return res.json()
 
+    @patch.dict(os.environ, {"OPENAI_API_KEY": ""})
     def test_full_review_flow(self):
         c = self.c
         root = self.ok(c.post("/knowledge/concepts/new", json={"name": "Estadística"}))["id"]
@@ -187,6 +188,8 @@ class ReviewApiIntegrationTests(unittest.TestCase):
         job = self.ok(c.post("/knowledge/review/worker/claim", json={"worker_id": "t"}))["job"]
         self.assertEqual(job["block_id"], b)
         self.assertNotIn("{{c1::", job["content"])
+        self.assertIn("¿Raíz de la varianza?", job["prompt"])  # existing cards are listed
+        self.assertIn("flashcards", job["system_prompt"])
         self.assertIsNone(self.ok(c.post("/knowledge/review/worker/claim", json={}))["job"])
         res = self.ok(c.post(f"/knowledge/review/worker/jobs/{job['id']}/result",
                              json={"cards": [{"question": "¿Qué mide?", "answer": "Dispersión"}]}))
@@ -209,6 +212,54 @@ class ReviewApiIntegrationTests(unittest.TestCase):
         # Deleting the concept tree cascades to cards and jobs.
         self.ok(c.delete(f"/knowledge/concepts/{root}"))
         self.assertEqual(self.ok(c.get("/knowledge/cards")), [])
+
+    @patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"})
+    def test_openai_fallback_when_local_worker_offline(self):
+        import psycopg2
+        c = self.c
+        db = psycopg2.connect()
+        db.cursor().execute("DELETE FROM knowledge_worker_heartbeat")
+        db.commit()
+        cid = self.ok(c.post("/knowledge/concepts/new", json={"name": "Fallback"}))["id"]
+        b1, b2 = (self.ok(c.post("/knowledge/block/new", json={
+            "concept_id": cid, "block_type": "definition", "content": f"# B{i}\nTexto {i}."}))["id"] for i in (1, 2))
+        fake = {"cards": [{"question": "¿Pregunta?", "answer": "Respuesta"}]}
+
+        with patch("routers.intel_review.openai_cards", return_value=fake) as llm:
+            # Mac offline: the backend drains the queue itself (background task).
+            r = self.ok(c.post("/knowledge/cards/generate", json={"block_ids": [b1]}))
+            self.assertEqual(r["provider"], "openai")
+            self.assertEqual(llm.call_count, 1)
+            self.assertIn("Texto 1", llm.call_args.args[1])
+            cards = self.ok(c.get("/knowledge/cards", params={"block_id": b1, "status": "pending"}))
+            self.assertEqual([x["source"] for x in cards], ["llm"])
+
+            # Mac online (recent claim): jobs stay for the local worker.
+            self.assertEqual(self.ok(c.post("/knowledge/review/worker/claim", json={"worker_id": "mac"}))["job"], None)
+            r = self.ok(c.post("/knowledge/cards/generate", json={"block_ids": [b2]}))
+            self.assertEqual(r["provider"], "local")
+            jobs = self.ok(c.get("/knowledge/cards/jobs"))
+            self.assertTrue(jobs["worker_online"])
+            self.assertEqual(jobs["counts"].get("pending"), 1)
+            self.assertEqual(llm.call_count, 1)
+
+            # Mac goes away with work pending: the status poll hands it to OpenAI.
+            db.cursor().execute("UPDATE knowledge_worker_heartbeat SET last_seen = NOW() - INTERVAL '1 hour'")
+            db.commit()
+            jobs = self.ok(c.get("/knowledge/cards/jobs"))
+            self.assertFalse(jobs["worker_online"])
+            self.assertEqual(llm.call_count, 2)
+            self.assertEqual(self.ok(c.get("/knowledge/cards/jobs"))["counts"].get("pending"), None)
+
+        with patch("routers.intel_review.openai_cards", side_effect=RuntimeError("quota")):
+            db.cursor().execute("DELETE FROM knowledge_worker_heartbeat")
+            db.commit()
+            self.ok(c.post("/knowledge/cards/generate", json={"block_ids": [b2]}))
+            failures = self.ok(c.get("/knowledge/cards/jobs"))["recent_failures"]
+            self.assertIn("openai: quota", failures[0]["error"])
+
+        self.ok(c.post("/knowledge/review/worker/claim", json={"worker_id": "openai"}), 400)
+        db.close()
 
 
 if __name__ == "__main__":

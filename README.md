@@ -171,7 +171,8 @@ python -m unittest discover tests
 | `B2_APPLICATION_KEY` | Backblaze B2 application key |
 | `B2_BUCKET_NAME` | Backblaze B2 bucket name |
 | `B2_BUCKET_ID` | Backblaze B2 bucket ID (optional, needed for restricted keys) |
-| `OPENAI_API_KEY` | OpenAI API key (optional, for AI features) |
+| `OPENAI_API_KEY` | OpenAI API key (optional, for AI features; also Intel card generation while the local worker is offline) |
+| `CARDS_WORKER_OFFLINE_SEC` / `CARDS_OPENAI_MODEL` | Intel cards: seconds without a worker poll before falling back to OpenAI (default 300) / model (default `gpt-4o-mini`) |
 | `CALENDAR_DAY_START_HOUR` / `CALENDAR_DAY_END_HOUR` | Working day window (default 5 / 21) |
 | `CALENDAR_AFTERNOON_HOUR` / `CALENDAR_EVENING_HOUR` | Franja cut-offs (default 12 / 17) |
 | `CALENDAR_TASK_COST_MIN` | Estimated minutes per pending task (default 20) |

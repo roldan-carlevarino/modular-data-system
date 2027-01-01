@@ -13,7 +13,18 @@ algorithm used by Anki). Code: `backend/app/api/intel_cards.py` (parsing),
 |--------|-----|--------------------|
 | `parsed` | Syntax written inside a block (below). Synced on every block save. | `active` |
 | `enroll` | "Enroll whole blocks" for a concept subtree, or per block: one "recall this block" card. | `active` |
-| `llm` | "✨ Generate cards" queues a job; the local knowledge worker (Ollama) suggests Q/A cards. | `pending` until approved in **Inbox** |
+| `llm` | "✨ Generate cards" queues a job; the local knowledge worker (Ollama) suggests Q/A cards — or OpenAI while the worker is offline (see below). | `pending` until approved in **Inbox** |
+
+### LLM provider: local worker first, OpenAI when the Mac is off
+
+Every time the knowledge worker polls `/review/worker/claim` the backend records a heartbeat
+(`knowledge_worker_heartbeat`). If no worker has polled for `CARDS_WORKER_OFFLINE_SEC`
+(default 300 s) and `OPENAI_API_KEY` is set, the backend processes the queue itself with
+`CARDS_OPENAI_MODEL` (default `gpt-4o-mini`) in a background task — right after "Generate", and
+whenever the Review overlay checks `/cards/jobs` (so jobs left behind when the Mac shut down are
+picked up too). Both paths use the same prompt (`intel_cards.CARDS_SYSTEM_PROMPT`) and the same
+Inbox; as soon as the Mac polls again new jobs go back to Ollama. Block content is sent to OpenAI
+only in this fallback case.
 
 ### Block syntax
 
@@ -66,7 +77,7 @@ syntax is removed the card becomes `orphaned` (history kept) and comes back if t
 | PATCH | `/cards/{id}` | `{status: active\|suspended}`; LLM cards also `prompt_md`/`answer_md` |
 | DELETE | `/cards/{id}` | Discard an LLM suggestion |
 | POST | `/cards/generate` | Queue LLM generation for `{concept_id}` or `{block_ids}` |
-| GET | `/cards/jobs` | Generation queue status |
+| GET | `/cards/jobs` | Queue status, `worker_online`, `openai_fallback` (also resumes the OpenAI fallback) |
 | POST | `/review/worker/claim`, `/review/worker/jobs/{id}/result\|fail\|release` | Used by the knowledge worker |
 
 Every review is appended to `knowledge_review_log`, which is enough to re-optimise the FSRS

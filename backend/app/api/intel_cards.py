@@ -228,3 +228,36 @@ def block_card(content, title, concept_name):
 def llm_card_key(question):
     norm = re.sub(r"\s+", " ", question or "").strip().lower()
     return "llm-" + hashlib.sha1(norm.encode("utf-8")).hexdigest()[:12]
+
+
+# Prompt shared by the local worker (Ollama) and the OpenAI fallback.
+CARDS_SYSTEM_PROMPT = (
+    "You write high-quality spaced-repetition flashcards from a study note. "
+    "Return STRICT JSON only, exactly this shape:\n"
+    '{"cards": [{"question": string, "answer": string}]}\n'
+    "Rules:\n"
+    "- Write in the SAME LANGUAGE as the note.\n"
+    "- One atomic fact per card (minimum information principle). Prefer "
+    "'why'/'how'/'when' questions and definitions over trivia.\n"
+    "- The question must be answerable without seeing the note; include the "
+    "needed context, but never the answer itself.\n"
+    "- Answers are short: one sentence or one formula.\n"
+    "- Keep math in LaTeX with $...$ (inline) or $$...$$ (display); copy "
+    "formulas exactly from the note.\n"
+    "- Only use information from the note. Do not invent facts.\n"
+    "- Do not repeat any of the EXISTING QUESTIONS.\n"
+    "- Output ONLY the JSON object."
+)
+
+
+def build_cards_prompt(job):
+    existing = "\n".join(f"- {q[:200]}" for q in job.get("existing_prompts") or []) or "(none)"
+    content = (job.get("content") or "")[:6000]
+    return (
+        f"CONCEPT: {job.get('concept_name') or '(unknown)'}\n"
+        f"BLOCK: {job.get('block_title') or '(untitled)'} [{job.get('block_type') or 'note'}]\n\n"
+        f"EXISTING QUESTIONS (do not repeat):\n{existing}\n\n"
+        f"NOTE:\n{content}\n\n"
+        f"Write at most {job.get('max_cards') or 8} flashcards (fewer is fine for short "
+        "notes) and answer in JSON."
+    )

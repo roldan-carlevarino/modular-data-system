@@ -14,6 +14,7 @@ syntax was removed from the block; kept for history, revived if it returns).
 import json
 import os
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
@@ -33,6 +34,8 @@ JOB_LEASE_MINUTES = 15
 DAY_START_HOUR = 4
 MAX_LLM_CARDS = 12
 AUTOGEN_DELAY = timedelta(minutes=int(os.getenv("CARDS_AUTOGEN_DELAY_MIN", "10")))
+AUTOGEN_POLL_SEC = int(os.getenv("CARDS_AUTOGEN_POLL_SEC", "60"))
+BACKFILL_EVERY = timedelta(hours=1)
 WORKER_OFFLINE_SEC = int(os.getenv("CARDS_WORKER_OFFLINE_SEC", "300"))
 OPENAI_CARDS_MODEL = os.getenv("CARDS_OPENAI_MODEL", "gpt-4o-mini")
 FALLBACK_WORKER_ID = "openai"
@@ -1058,6 +1061,47 @@ def drain_with_openai(max_jobs=DRAIN_MAX_JOBS):
         return done
     finally:
         _drain_lock.release()
+
+
+# ---------- background scheduler ----------
+# The local worker polls on its own; this loop covers the Mac being off, so
+# cards get generated even if nobody opens the dashboard.
+
+_scheduler = {"started": False, "last_backfill": None}
+
+
+def autogen_tick(now=None):
+    """One scheduler pass: re-queue blocks missing AI cards (hourly) and hand
+    ready jobs to OpenAI while the local worker is offline."""
+    now = now or datetime.now(timezone.utc)
+    conn = _conn()
+    try:
+        cur = _dict_cur(conn)
+        last = _scheduler["last_backfill"]
+        if last is None or now - last >= BACKFILL_EVERY:
+            backfill_jobs(cur)
+            _scheduler["last_backfill"] = now
+        ready = _use_openai_fallback(cur) and _claimable_jobs(cur)
+        conn.commit()
+    finally:
+        conn.close()
+    return drain_with_openai() if ready else 0
+
+
+def start_autogen_loop():
+    if _scheduler["started"] or AUTOGEN_POLL_SEC <= 0:
+        return
+    _scheduler["started"] = True
+
+    def run():
+        while True:
+            time.sleep(AUTOGEN_POLL_SEC)
+            try:
+                autogen_tick()
+            except Exception as e:
+                print(f"[intel_review] autogen tick failed: {e}")
+
+    threading.Thread(target=run, name="intel-cards-autogen", daemon=True).start()
 
 
 @router.post("/cards/generate")

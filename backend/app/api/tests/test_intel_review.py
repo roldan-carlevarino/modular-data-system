@@ -369,6 +369,22 @@ class ReviewApiIntegrationTests(unittest.TestCase):
             self.assertIn("openai: quota", failures[0]["error"])
 
         self.ok(c.post("/knowledge/review/worker/claim", json={"worker_id": "openai"}), 400)
+
+        # Background scheduler: nobody opens the dashboard and the Mac is off.
+        db.cursor().execute("DELETE FROM knowledge_worker_heartbeat")
+        db.commit()
+        b3 = self.ok(c.post("/knowledge/block/new", json={
+            "concept_id": cid, "block_type": "definition", "content": "# B3\nTexto 3."}))["id"]
+        db.cursor().execute("UPDATE knowledge_card_job SET not_before = NOW() WHERE block_id = %s", (b3,))
+        db.commit()
+        with patch("routers.intel_review.openai_cards", return_value=fake) as llm:
+            self.assertEqual(intel_review.autogen_tick(), 1)
+            self.assertEqual(llm.call_count, 1)
+            self.assertEqual(intel_review.autogen_tick(), 0)  # nothing ready
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
+            db.cursor().execute("UPDATE knowledge_card_job SET status = 'pending', not_before = NOW() WHERE block_id = %s", (b3,))
+            db.commit()
+            self.assertEqual(intel_review.autogen_tick(), 0)  # no key: wait for the Mac
         db.close()
 
 

@@ -1,5 +1,6 @@
 import psycopg2
 import os
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,7 +15,7 @@ from routers.rss import router as rss_router
 from routers.tasks import router as tasks_router
 from routers.pomodoro import router as pomodoro_router
 from routers.intel import router as intel_router
-from routers.intel_review import router as intel_review_router, migrate as intel_review_migrate
+from routers.intel_review import router as intel_review_router, migrate as intel_review_migrate, start_autogen_loop
 from routers.logs import router as logs_router
 from routers.shopping import router as shopping_router
 from routers.plaza import router as plaza_router
@@ -352,7 +353,14 @@ try:
 except Exception as e:
     print(f"[migration] notes warning: {e}")
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(_app):
+    # Generates Intel review cards with OpenAI while the local worker is offline.
+    start_autogen_loop()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
 
 # Added first so CORS (added last = outermost) also decorates demo 403 responses.
 app.add_middleware(DemoRestrictionMiddleware)

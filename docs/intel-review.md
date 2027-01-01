@@ -36,8 +36,9 @@ Hand-written syntax is still honoured but no longer advertised in the UI:
 Every time the knowledge worker polls `/review/worker/claim` the backend records a heartbeat
 (`knowledge_worker_heartbeat`). If no worker has polled for `CARDS_WORKER_OFFLINE_SEC`
 (default 300 s) and `OPENAI_API_KEY` is set, the backend processes ready jobs itself with
-`CARDS_OPENAI_MODEL` (default `gpt-4o-mini`) in a background task, triggered whenever the
-dashboard loads review stats or job status. Both paths use the same prompt
+`CARDS_OPENAI_MODEL` (default `gpt-4o-mini`). A scheduler thread inside the API checks the queue
+every `CARDS_AUTOGEN_POLL_SEC` (default 60 s; `0` disables it), so this happens without anyone
+opening the dashboard; it also re-queues blocks still missing AI cards once an hour. Both paths use the same prompt
 (`intel_cards.CARDS_SYSTEM_PROMPT`). Block content is sent to OpenAI only in this fallback case.
 
 ## Scheduling rules

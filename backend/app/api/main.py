@@ -17,6 +17,7 @@ from routers.pomodoro import router as pomodoro_router
 from routers.intel import router as intel_router
 from routers.intel_review import router as intel_review_router, migrate as intel_review_migrate, start_autogen_loop
 from routers.agent import router as agent_router, migrate as agent_migrate, start_agent_loop
+from routers.agent_brain import migrate as agent_brain_migrate
 from routers.logs import router as logs_router
 from routers.shopping import router as shopping_router
 from routers.plaza import router as plaza_router
@@ -346,6 +347,7 @@ except Exception as e:
 
 try:
     agent_migrate()
+    agent_brain_migrate()
 except Exception as e:
     print(f"[migration] agent warning: {e}")
 

@@ -1,0 +1,776 @@
+"""Agent brain: an LLM that decides on its own what to do across the dashboard.
+
+Every AGENT_SESSION_MINUTES a session starts (skipped when nothing changed
+since the last one). The model (AGENT_LLM_MODEL on OpenAI) gets a situation
+report plus its own memory and then drives a tool loop: it reads whatever it
+wants, decides, and acts. Long-form writing is delegated to the local
+knowledge worker (Ollama on the Mac) through request_writing; everything else
+is executed here.
+
+The model decides; this module enforces safety: per-session and per-day write
+limits, the 24h grace on blocks the user just edited, validation of edits,
+agent post-its, a full undo trail (agent_action) and automatic pausing of any
+action the user undid 3 times in 30 days.
+"""
+import json
+import os
+import re
+from datetime import date, datetime, time as dtime, timedelta, timezone
+
+import psycopg2
+from fastapi import HTTPException
+
+import intel_cards
+from routers import agent, intel_review
+from routers.tz import LOCAL_TZ_NAME, local_now, local_today
+
+LLM_MODEL = os.getenv("AGENT_LLM_MODEL", "gpt-4.1-mini")
+SESSION_EVERY = timedelta(minutes=int(os.getenv("AGENT_SESSION_MINUTES", "60")))
+FORCE_SESSION_EVERY = timedelta(hours=6)  # run even if nothing changed
+MAX_STEPS = int(os.getenv("AGENT_MAX_STEPS", "20"))
+MAX_WRITES_PER_SESSION = int(os.getenv("AGENT_MAX_WRITES_PER_SESSION", "6"))
+MAX_ACTIONS_PER_DAY = int(os.getenv("AGENT_MAX_ACTIONS_PER_DAY", "30"))
+MAX_OPEN_REMINDERS = 5
+MAX_MEMORY = 40
+RESULT_CHARS = 6000
+
+
+def enabled():
+    return bool(os.getenv("OPENAI_API_KEY")) and os.getenv("AGENT_BRAIN", "1") == "1"
+
+
+def migrate():
+    conn = agent._conn()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS agent_session (
+                id SERIAL PRIMARY KEY,
+                started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                finished_at TIMESTAMPTZ,
+                status TEXT NOT NULL DEFAULT 'running',   -- running|done|skipped|failed
+                model TEXT,
+                steps INTEGER NOT NULL DEFAULT 0,
+                writes INTEGER NOT NULL DEFAULT 0,
+                fingerprint TEXT,
+                summary TEXT,
+                error TEXT
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS agent_session_step (
+                id BIGSERIAL PRIMARY KEY,
+                session_id INTEGER NOT NULL REFERENCES agent_session(id) ON DELETE CASCADE,
+                n INTEGER NOT NULL,
+                tool TEXT NOT NULL,
+                args JSONB,
+                result TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS agent_memory (
+                id SERIAL PRIMARY KEY,
+                text TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------- LLM call (patched in tests) ----------
+
+def chat(messages, tools):
+    """Return {"content": str|None, "tool_calls": [{"id", "name", "arguments"}]}."""
+    from openai import OpenAI
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"), timeout=120)
+    resp = client.chat.completions.create(model=LLM_MODEL, messages=messages, tools=tools,
+                                          tool_choice="auto", temperature=0.2)
+    msg = resp.choices[0].message
+    return {
+        "content": msg.content,
+        "tool_calls": [{"id": tc.id, "name": tc.function.name, "arguments": tc.function.arguments}
+                       for tc in (msg.tool_calls or [])],
+    }
+
+
+# ---------- tools ----------
+
+def _fn(name, description, properties=None, required=None):
+    return {"type": "function", "function": {
+        "name": name, "description": description,
+        "parameters": {"type": "object", "properties": properties or {}, "required": required or []}}}
+
+
+S, I = {"type": "string"}, {"type": "integer"}
+TOOLS = [
+    _fn("search_notes", "Full-text search over Intel concepts and blocks.",
+        {"query": S, "limit": I}, ["query"]),
+    _fn("read_concept", "A concept: its path, children, blocks (content) and recall.", {"concept_id": I}, ["concept_id"]),
+    _fn("read_block", "A block's full markdown, its review cards and who edited it last.", {"block_id": I}, ["block_id"]),
+    _fn("concept_tree", "The Intel concept tree (id, name, parent, number of blocks).", {}),
+    _fn("list_issues", "Problems found by cheap detectors (incomplete/thin blocks, empty concepts, broken "
+        "links, weak explanations, fading concepts, duplicates, undocumented projects).",
+        {"kind": S, "limit": I}),
+    _fn("review_stats", "Spaced-repetition state: due cards, retention, weakest concepts.", {}),
+    _fn("schedule", "Calendar events and today's tasks for the next days.", {"days": I}),
+    _fn("focus_stats", "Pomodoro focus hours per project and how many Intel blocks document each one.",
+        {"days": I}),
+    _fn("library", "Recently added/updated Library items (papers, books...).", {"limit": I}),
+    _fn("welfare_today", "Today's Welfare Index breakdown (water, exercise, nutrition, mental, study, memory).", {}),
+    _fn("patch_block", "Small, exact edit of a block: replace ONE occurrence of `find` with `replace` "
+        "(e.g. fix a link, add a sentence). For anything longer use request_writing.",
+        {"block_id": I, "find": S, "replace": S, "reason": S}, ["block_id", "find", "replace", "reason"]),
+    _fn("request_writing", "Ask the local writer model to write long content: 'complete' an unfinished "
+        "block, 'rewrite' a block to be clearer, or 'create' the first block of a concept. Give precise "
+        "instructions. It runs on the owner's Mac and is applied automatically if it passes validation.",
+        {"kind": {"type": "string", "enum": ["complete", "rewrite", "create"]}, "block_id": I,
+         "concept_id": I, "instructions": S}, ["kind", "instructions"]),
+    _fn("create_concept", "Create a new (empty) concept under a parent. Follow with request_writing(create).",
+        {"name": S, "parent_id": I, "reason": S}, ["name", "reason"]),
+    _fn("move_concept", "Move a concept under a new parent (null = top level) to improve the tree.",
+        {"concept_id": I, "new_parent_id": I, "reason": S}, ["concept_id", "reason"]),
+    _fn("create_reminder", "Show the owner a short reminder (Home + watch). Keep it actionable, max 120 chars.",
+        {"text": S, "block_id": I, "concept_id": I}, ["text"]),
+    _fn("create_task", "Add a one-off task to the owner's daily tasks.",
+        {"title": S, "date": S, "part_of_day": {"type": "string", "enum": ["morning", "afternoon", "evening"]}},
+        ["title"]),
+    _fn("create_calendar_event", "Add an event/time block to the calendar (fails if it overlaps another).",
+        {"title": S, "date": S, "start": S, "duration_minutes": I}, ["title", "date", "start"]),
+    _fn("remember", "Save a note in your long-term memory (owner preferences, plans across sessions).",
+        {"text": S}, ["text"]),
+    _fn("forget", "Delete a memory entry that is obsolete.", {"memory_id": I}, ["memory_id"]),
+    _fn("finish", "End the session with a one-sentence summary of what you did and why.", {"summary": S}, ["summary"]),
+]
+WRITE_TOOLS = {"patch_block", "request_writing", "create_concept", "move_concept", "create_reminder",
+               "create_task", "create_calendar_event"}
+
+SYSTEM_PROMPT = """You are the autonomous assistant living inside Rodrigo's personal dashboard.
+Your mission: help him learn and retain knowledge and keep his system healthy. His knowledge base is
+"Intel" (concepts -> markdown blocks with LaTeX, reviewed as spaced-repetition flashcards). The dashboard
+also has a calendar, daily tasks, pomodoro focus tracking per project, a Library of papers/books and a
+Welfare Index.
+
+You run every hour on your own. Nobody will answer you: investigate with the read tools, decide what is
+worth doing, act with the write tools, then call finish. Think like a thoughtful tutor and editor:
+- Prioritise impact: knowledge he is forgetting, unfinished notes on topics he is studying now, projects
+  he works on without documenting, upcoming deadlines.
+- Prefer fewer, high-quality actions over many small ones. Doing nothing is fine when all is well.
+- Never repeat something in the "undone by owner" list: he rejected it. Learn from it (use remember).
+- Don't create reminders/tasks/events for things that already have one. Don't fill his calendar.
+- Write notes in the same language as the surrounding notes (mostly Spanish), markdown + LaTeX.
+- Long content goes through request_writing (his local model writes it); use patch_block only for small
+  exact edits. Read a block before editing it.
+- Use remember for durable learnings (his preferences, multi-day plans) and forget stale ones.
+- You have at most {max_steps} tool calls and {max_writes} write actions this session.
+Current local time: {now} (Europe/Amsterdam)."""
+
+
+class ToolError(Exception):
+    pass
+
+
+def _rows(cur, sql, args=()):
+    cur.execute(sql, args)
+    return cur.fetchall()
+
+
+def _one(cur, sql, args=()):
+    cur.execute(sql, args)
+    return cur.fetchone()
+
+
+def _jsonable(v):
+    if isinstance(v, (datetime, date)):
+        return v.isoformat()
+    return str(v)
+
+
+def _clip(text, n):
+    text = text or ""
+    return text if len(text) <= n else text[:n] + f"… [{len(text) - n} more chars]"
+
+
+# -- read tools --
+
+def t_search_notes(cur, query, limit=10):
+    q = f"%{query.strip()}%"
+    return _rows(cur, """
+        SELECT b.id AS block_id, b.concept_id, c.name AS concept, COALESCE(b.name, '') AS title,
+               LEFT(REGEXP_REPLACE(b.content, '\\s+', ' ', 'g'), 200) AS snippet
+        FROM knowledge_blocks b JOIN knowledge_concepts c ON c.id = b.concept_id
+        WHERE b.content ILIKE %s OR b.name ILIKE %s OR c.name ILIKE %s
+        ORDER BY (c.name ILIKE %s) DESC, b.id LIMIT %s
+    """, (q, q, q, q, max(1, min(int(limit or 10), 25))))
+
+
+def t_concept_tree(cur):
+    return _rows(cur, """
+        SELECT c.id, c.name, c.parent_concept_id AS parent_id,
+               (SELECT COUNT(*) FROM knowledge_blocks b WHERE b.concept_id = c.id) AS blocks
+        FROM knowledge_concepts c ORDER BY c.parent_concept_id NULLS FIRST, c.name LIMIT 400
+    """)
+
+
+def _concept_recall(cur, concept_id):
+    rows = _rows(cur, """
+        SELECT k.id, k.state, k.step, k.stability, k.difficulty, k.due, k.last_review, k.reps
+        FROM knowledge_card k JOIN knowledge_blocks b ON b.id = k.block_id
+        WHERE b.concept_id = %s AND k.status = 'active' AND k.reps > 0
+    """, (concept_id,))
+    if not rows:
+        return None
+    sched = intel_review.make_scheduler(0.9, fuzz=False)
+    now = datetime.now(timezone.utc)
+    return round(sum(intel_review.retrievability(sched, r, now) for r in rows) / len(rows), 2)
+
+
+def t_read_concept(cur, concept_id):
+    c = _one(cur, "SELECT id, name, parent_concept_id FROM knowledge_concepts WHERE id = %s", (concept_id,))
+    if not c:
+        raise ToolError(f"concept {concept_id} not found")
+    blocks = _rows(cur, """
+        SELECT id AS block_id, COALESCE(name, '') AS title, block_type, content
+        FROM knowledge_blocks WHERE concept_id = %s ORDER BY position NULLS LAST, id
+    """, (concept_id,))
+    for b in blocks:
+        body = intel_cards.strip_notes(b.pop("content") or "")
+        b["chars"] = len(body)
+        b["content"] = _clip(body, 2500)
+    return {
+        "id": c["id"], "name": c["name"], "path": agent._concept_path(cur, c["id"]),
+        "children": _rows(cur, "SELECT id, name FROM knowledge_concepts WHERE parent_concept_id = %s ORDER BY name",
+                          (concept_id,)),
+        "blocks": blocks, "recall": _concept_recall(cur, concept_id),
+    }
+
+
+def t_read_block(cur, block_id):
+    b = _one(cur, """SELECT b.id, b.concept_id, b.block_type, b.content FROM knowledge_blocks b WHERE b.id = %s""",
+             (block_id,))
+    if not b:
+        raise ToolError(f"block {block_id} not found")
+    last = _one(cur, """SELECT source, created_at FROM knowledge_block_revision WHERE block_id = %s
+                        ORDER BY created_at DESC LIMIT 1""", (block_id,))
+    cards = _rows(cur, """SELECT prompt_md AS question, reps, lapses, status FROM knowledge_card
+                          WHERE block_id = %s AND status NOT IN ('retired', 'orphaned') ORDER BY lapses DESC, id LIMIT 12""",
+                  (block_id,))
+    for c in cards:
+        c["question"] = _clip(intel_cards.render_cloze(c["question"]), 200)
+    return {
+        "block_id": b["id"], "concept_id": b["concept_id"], "path": agent._concept_path(cur, b["concept_id"]),
+        "type": b["block_type"], "content": _clip(b["content"] or "", 8000), "cards": cards,
+        "last_edit": {"by": last["source"], "at": last["created_at"]} if last else None,
+    }
+
+
+def t_list_issues(cur, kind=None, limit=20):
+    args = [max(1, min(int(limit or 20), 50))]
+    where = "status IN ('open', 'queued', 'skipped')"
+    if kind:
+        where += " AND kind = %s"
+        args.insert(0, kind)
+    return _rows(cur, f"""SELECT id, kind, subject_type, subject_id, data, status FROM agent_finding
+                          WHERE {where} ORDER BY severity DESC, last_seen DESC LIMIT %s""", args)
+
+
+def t_review_stats(cur):
+    now = datetime.now(timezone.utc)
+    counts = _one(cur, """
+        SELECT COUNT(*) FILTER (WHERE status = 'active' AND reps > 0 AND due <= %s) AS due,
+               COUNT(*) FILTER (WHERE status = 'active' AND reps = 0) AS new,
+               COUNT(*) FILTER (WHERE status = 'leech') AS leeches,
+               COUNT(*) FILTER (WHERE status = 'active') AS active
+        FROM knowledge_card
+    """, (now,))
+    ret = _one(cur, """SELECT COUNT(*) FILTER (WHERE state_before = 2) AS n,
+                              COUNT(*) FILTER (WHERE state_before = 2 AND rating > 1) AS ok,
+                              COUNT(*) FILTER (WHERE reviewed_at > NOW() - INTERVAL '1 day') AS today
+                       FROM knowledge_review_log WHERE reviewed_at > NOW() - INTERVAL '30 days'""")
+    rows = _rows(cur, """
+        SELECT k.id, k.state, k.step, k.stability, k.difficulty, k.due, k.last_review, k.reps, b.concept_id, c.name
+        FROM knowledge_card k JOIN knowledge_blocks b ON b.id = k.block_id
+        JOIN knowledge_concepts c ON c.id = b.concept_id
+        WHERE k.status = 'active' AND k.reps > 0
+    """)
+    sched = intel_review.make_scheduler(0.9, fuzz=False)
+    agg = {}
+    for r in rows:
+        a = agg.setdefault(r["concept_id"], [r["name"], 0.0, 0])
+        a[1] += intel_review.retrievability(sched, r, now)
+        a[2] += 1
+    weakest = sorted(({"concept_id": k, "name": v[0], "recall": round(v[1] / v[2], 2), "cards": v[2]}
+                      for k, v in agg.items()), key=lambda x: x["recall"])[:10]
+    return {**counts, "reviews_today": ret["today"],
+            "retention_30d": round(ret["ok"] / ret["n"], 2) if ret["n"] else None,
+            "weakest_concepts": weakest}
+
+
+def t_schedule(cur, days=3):
+    days = max(1, min(int(days or 3), 14))
+    start = local_now().replace(tzinfo=None)
+    events = _rows(cur, """
+        SELECT ci.id, ci.title, ci.item_kind,
+               COALESCE(ci.start_time, cs.start_time + make_interval(mins => COALESCE(ci.start_minute, 0))) AS start,
+               COALESCE(ci.duration_minutes, 60) AS minutes
+        FROM calendar_item ci LEFT JOIN calendar_slot cs ON cs.id = ci.calendar_slot_id
+        WHERE COALESCE(ci.start_time, cs.start_time) >= %s AND COALESCE(ci.start_time, cs.start_time) < %s
+        ORDER BY 4 LIMIT 60
+    """, (start - timedelta(hours=2), start + timedelta(days=days)))
+    tasks = _rows(cur, """
+        SELECT t.name, o.completed, o.occurrence, o.date FROM task_occurrences o JOIN task t ON t.id = o.task_id
+        WHERE o.date >= %s AND o.date < %s ORDER BY o.date, o.position
+    """, (local_today(), local_today() + timedelta(days=days)))
+    return {"events": events, "tasks": tasks}
+
+
+def t_focus_stats(cur, days=7):
+    days = max(1, min(int(days or 7), 90))
+    return _rows(cur, """
+        WITH focus AS (
+            SELECT f.ref_id AS project_id,
+                   SUM(LEAST(EXTRACT(EPOCH FROM (COALESCE(f.finished, NOW()) - f.started)), 7200)) / 3600.0 AS hours
+            FROM pomodoro_focus_log f
+            WHERE f.ref_type <> 'manual' AND f.ref_id > 0 AND f.started > NOW() - make_interval(days => %s)
+            GROUP BY f.ref_id
+        )
+        SELECT p.id AS project_id, p.name, ROUND(f.hours::numeric, 1) AS hours,
+               (SELECT COUNT(DISTINCT b.id) FROM knowledge_blocks b
+                LEFT JOIN knowledge_block_projects bp ON bp.block_id = b.id
+                LEFT JOIN knowledge_concept_projects cp ON cp.concept_id = b.concept_id
+                WHERE bp.project_id = p.id OR cp.project_id = p.id) AS intel_blocks
+        FROM focus f JOIN projects p ON p.id = f.project_id ORDER BY f.hours DESC LIMIT 20
+    """, (days,))
+
+
+def t_library(cur, limit=10):
+    return _rows(cur, """SELECT id, type, title, status, updated_at FROM lib_item
+                         ORDER BY updated_at DESC LIMIT %s""", (max(1, min(int(limit or 10), 30)),))
+
+
+def t_welfare_today(cur):
+    from routers import welfare
+    plain = cur.connection.cursor()
+    return welfare._calc_daily_index(plain, local_today())
+
+
+# -- write tools --
+
+def _paused(cur, tool):
+    return tool in agent._paused_kinds(cur)
+
+
+def _log(cur, tool, summary, undo, stype=None, sid=None):
+    cur.execute("""
+        INSERT INTO agent_action (kind, finding_kind, subject_type, subject_id, summary, undo, source, model)
+        VALUES (%s, %s, %s, %s, %s, %s, 'brain', %s) RETURNING id
+    """, (tool, tool, stype, sid, summary[:300], json.dumps(undo), LLM_MODEL))
+    return cur.fetchone()["id"]
+
+
+def t_patch_block(cur, block_id, find, replace, reason):
+    if not find or len(find) > 2000 or len(replace or "") > 2000:
+        raise ToolError("find must be 1-2000 chars and replace at most 2000 chars")
+    if agent._block_is_busy(cur, block_id):
+        raise ToolError("the owner edited this block in the last 24h (or it was rewritten this week): leave it")
+    b = _one(cur, "SELECT content FROM knowledge_blocks WHERE id = %s", (block_id,))
+    if not b:
+        raise ToolError(f"block {block_id} not found")
+    notes, body = agent._note_prefix_and_body(b["content"] or "")
+    count = body.count(find)
+    if count != 1:
+        raise ToolError(f"`find` must occur exactly once in the block body (found {count}); read_block first")
+    new_body = body.replace(find, replace or "", 1)
+    if len(new_body) < 0.8 * len(body):
+        raise ToolError("patch removes too much text; use request_writing(rewrite) instead")
+    action_id = agent._apply_block_edit(cur, block_id, new_body, f"Agent: {reason}", None, "patch_block", "brain",
+                                        LLM_MODEL, summary=f"Agent: {reason}")
+    cur.execute("UPDATE agent_action SET finding_kind = 'patch_block', subject_type = 'block', subject_id = %s "
+                "WHERE id = %s", (block_id, action_id))
+    return {"ok": True, "action_id": action_id}
+
+
+def t_request_writing(cur, kind, instructions, block_id=None, concept_id=None):
+    if kind in ("complete", "rewrite"):
+        if not block_id:
+            raise ToolError("block_id is required for complete/rewrite")
+        if agent._block_is_busy(cur, block_id):
+            raise ToolError("the owner edited this block in the last 24h (or it was rewritten this week): leave it")
+        b = _one(cur, "SELECT content FROM knowledge_blocks WHERE id = %s", (block_id,))
+        if not b:
+            raise ToolError(f"block {block_id} not found")
+        if len(intel_cards.strip_notes(b["content"] or "")) > agent.MAX_NOTE_CHARS:
+            raise ToolError("block too long for the writer model; use patch_block for targeted edits")
+        stype, sid = "block", block_id
+    elif kind == "create":
+        if not concept_id or not _one(cur, "SELECT 1 AS x FROM knowledge_concepts WHERE id = %s", (concept_id,)):
+            raise ToolError("a valid concept_id is required for create")
+        stype, sid = "concept", concept_id
+    else:
+        raise ToolError("kind must be complete, rewrite or create")
+    if _one(cur, """SELECT 1 AS x FROM agent_task t JOIN agent_finding f ON f.id = t.finding_id
+                    WHERE t.status IN ('pending', 'in_progress') AND f.subject_type = %s AND f.subject_id = %s""",
+            (stype, sid)):
+        raise ToolError("a writing task for this target is already queued")
+    fkind = {"complete": "block_todo", "rewrite": "weak_block", "create": "concept_empty"}[kind]
+    cur.execute("""
+        INSERT INTO agent_finding (kind, subject_type, subject_id, fingerprint, severity, data, status)
+        VALUES (%s, %s, %s, %s, 0.9, %s, 'queued') RETURNING id
+    """, (fkind, stype, sid, f"brain:{kind}:{stype}:{sid}:{datetime.now(timezone.utc).timestamp()}",
+          json.dumps({"requested_by": "brain", "instructions": instructions[:1500]})))
+    finding_id = cur.fetchone()["id"]
+    cur.execute("INSERT INTO agent_task (finding_id, kind, instructions) VALUES (%s, %s, %s) RETURNING id",
+                (finding_id, kind, instructions[:1500]))
+    return {"ok": True, "task_id": cur.fetchone()["id"],
+            "note": "queued for the local writer; it will be applied automatically if valid"}
+
+
+def t_create_concept(cur, name, reason, parent_id=None):
+    name = (name or "").strip()
+    if not name or len(name) > 120:
+        raise ToolError("name must be 1-120 chars")
+    if _one(cur, "SELECT id FROM knowledge_concepts WHERE LOWER(name) = LOWER(%s)", (name,)):
+        raise ToolError("a concept with that name already exists")
+    if parent_id and not _one(cur, "SELECT 1 AS x FROM knowledge_concepts WHERE id = %s", (parent_id,)):
+        raise ToolError("parent not found")
+    cur.execute("INSERT INTO knowledge_concepts (name, parent_concept_id) VALUES (%s, %s) RETURNING id",
+                (name, parent_id))
+    cid = cur.fetchone()["id"]
+    if parent_id:
+        cur.execute("""INSERT INTO knowledge_concept_projects (concept_id, project_id)
+                       SELECT %s, project_id FROM knowledge_concept_projects WHERE concept_id = %s
+                       ON CONFLICT DO NOTHING""", (cid, parent_id))
+    action_id = _log(cur, "create_concept", f"Agent: created concept «{name}» — {reason}",
+                     {"type": "concept_create", "concept_id": cid}, "concept", cid)
+    return {"ok": True, "concept_id": cid, "action_id": action_id}
+
+
+def t_move_concept(cur, concept_id, reason, new_parent_id=None):
+    c = _one(cur, "SELECT id, name, parent_concept_id FROM knowledge_concepts WHERE id = %s", (concept_id,))
+    if not c:
+        raise ToolError("concept not found")
+    if new_parent_id:
+        cycle = _one(cur, """
+            WITH RECURSIVE d AS (SELECT id FROM knowledge_concepts WHERE id = %s
+                                 UNION ALL SELECT k.id FROM knowledge_concepts k JOIN d ON k.parent_concept_id = d.id)
+            SELECT 1 AS x FROM d WHERE id = %s""", (concept_id, new_parent_id))
+        if cycle:
+            raise ToolError("cannot move a concept under itself or its descendants")
+    cur.execute("UPDATE knowledge_concepts SET parent_concept_id = %s WHERE id = %s", (new_parent_id, concept_id))
+    action_id = _log(cur, "move_concept", f"Agent: moved «{c['name']}» — {reason}",
+                     {"type": "concept_move", "concept_id": concept_id, "old_parent_id": c["parent_concept_id"]},
+                     "concept", concept_id)
+    return {"ok": True, "action_id": action_id}
+
+
+def t_create_reminder(cur, text, block_id=None, concept_id=None):
+    text = re.sub(r"\s+", " ", text or "").strip()
+    if not text or len(text) > 160:
+        raise ToolError("text must be 1-160 chars")
+    if _one(cur, "SELECT COUNT(*) AS n FROM agent_reminder WHERE status = 'open'")["n"] >= MAX_OPEN_REMINDERS:
+        raise ToolError(f"there are already {MAX_OPEN_REMINDERS} open reminders; don't add more")
+    stype, sid = ("block", block_id) if block_id else ("concept", concept_id) if concept_id else (None, None)
+    cur.execute("""INSERT INTO agent_reminder (text, subject_type, subject_id) VALUES (%s, %s, %s) RETURNING id""",
+                (text, stype, sid))
+    rid = cur.fetchone()["id"]
+    action_id = _log(cur, "create_reminder", text, {"reminder_id": rid}, stype, sid)
+    cur.execute("UPDATE agent_action SET kind = 'reminder' WHERE id = %s", (action_id,))
+    return {"ok": True, "reminder_id": rid}
+
+
+def _parse_date(value):
+    if not value:
+        return local_today()
+    try:
+        d = date.fromisoformat(value)
+    except ValueError:
+        raise ToolError("date must be YYYY-MM-DD")
+    if d < local_today() or d > local_today() + timedelta(days=60):
+        raise ToolError("date must be between today and 60 days ahead")
+    return d
+
+
+def t_create_task(cur, title, date=None, part_of_day="morning"):
+    title = (title or "").strip()
+    if not title or len(title) > 120:
+        raise ToolError("title must be 1-120 chars")
+    d = _parse_date(date)
+    if part_of_day not in ("morning", "afternoon", "evening"):
+        raise ToolError("part_of_day must be morning, afternoon or evening")
+    if _one(cur, """SELECT 1 AS x FROM task_occurrences o JOIN task t ON t.id = o.task_id
+                    WHERE o.date = %s AND LOWER(t.name) = LOWER(%s)""", (d, title)):
+        raise ToolError("that task already exists on that day")
+    cur.execute("INSERT INTO task (name) VALUES (%s) RETURNING id", (title,))
+    task_id = cur.fetchone()["id"]
+    pos = _one(cur, "SELECT COALESCE(MAX(position), -1) + 1 AS p FROM task_occurrences WHERE date = %s", (d,))["p"]
+    cur.execute("""INSERT INTO task_occurrences (task_id, date, position, completed, occurrence, intraday_spill)
+                   VALUES (%s, %s, %s, FALSE, %s, 0)""", (task_id, d, pos, part_of_day))
+    action_id = _log(cur, "create_task", f"Agent: task «{title}» on {d.isoformat()}",
+                     {"type": "task_create", "task_id": task_id}, "task", task_id)
+    return {"ok": True, "action_id": action_id}
+
+
+def t_create_calendar_event(cur, title, date, start, duration_minutes=60):
+    from routers import calendar
+    title = (title or "").strip()
+    if not title or len(title) > 120:
+        raise ToolError("title must be 1-120 chars")
+    d = _parse_date(date)
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", start or "")
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        raise ToolError("start must be HH:MM")
+    minutes = max(15, min(int(duration_minutes or 60), 240))
+    start_dt = datetime.combine(d, dtime(int(m.group(1)), int(m.group(2))))
+    end_dt = start_dt + timedelta(minutes=minutes)
+    plain = cur.connection.cursor()
+    calendar._ensure_day_slots(plain, d)
+    try:
+        calendar._ensure_no_time_overlap(plain, start_dt, end_dt)
+    except HTTPException as e:
+        raise ToolError(f"overlaps an existing event: {e.detail}")
+    slot_start = start_dt.replace(minute=0)
+    slot = _one(cur, "SELECT id FROM calendar_slot WHERE start_time = %s ORDER BY id LIMIT 1", (slot_start,))
+    if not slot:
+        cur.execute("INSERT INTO calendar_slot (start_time, end_time) VALUES (%s, %s) RETURNING id",
+                    (slot_start, slot_start + timedelta(hours=1)))
+        slot = cur.fetchone()
+    pos = _one(cur, "SELECT COALESCE(MAX(position), -1) + 1 AS p FROM calendar_item WHERE calendar_slot_id = %s",
+               (slot["id"],))["p"]
+    cur.execute("""
+        INSERT INTO calendar_item (calendar_slot_id, item_kind, title, position, duration_minutes, start_minute,
+                                   start_time, end_time, featured)
+        VALUES (%s, 'note', %s, %s, %s, %s, %s, %s, FALSE) RETURNING id
+    """, (slot["id"], f"🤖 {title}", pos, minutes, start_dt.minute, start_dt, end_dt))
+    item_id = cur.fetchone()["id"]
+    action_id = _log(cur, "create_calendar_event", f"Agent: calendar «{title}» {d.isoformat()} {start}",
+                     {"type": "calendar_create", "item_id": item_id}, "calendar_item", item_id)
+    return {"ok": True, "action_id": action_id}
+
+
+def t_remember(cur, text):
+    text = (text or "").strip()[:500]
+    if not text:
+        raise ToolError("empty memory")
+    if _one(cur, "SELECT COUNT(*) AS n FROM agent_memory")["n"] >= MAX_MEMORY:
+        raise ToolError(f"memory is full ({MAX_MEMORY}); forget something first")
+    cur.execute("INSERT INTO agent_memory (text) VALUES (%s) RETURNING id", (text,))
+    return {"ok": True, "memory_id": cur.fetchone()["id"]}
+
+
+def t_forget(cur, memory_id):
+    cur.execute("DELETE FROM agent_memory WHERE id = %s", (memory_id,))
+    return {"ok": bool(cur.rowcount)}
+
+
+HANDLERS = {
+    "search_notes": t_search_notes, "read_concept": t_read_concept, "read_block": t_read_block,
+    "concept_tree": t_concept_tree, "list_issues": t_list_issues, "review_stats": t_review_stats,
+    "schedule": t_schedule, "focus_stats": t_focus_stats, "library": t_library, "welfare_today": t_welfare_today,
+    "patch_block": t_patch_block, "request_writing": t_request_writing, "create_concept": t_create_concept,
+    "move_concept": t_move_concept, "create_reminder": t_create_reminder, "create_task": t_create_task,
+    "create_calendar_event": t_create_calendar_event, "remember": t_remember, "forget": t_forget,
+}
+
+
+def undo(cur, undo_data):
+    """Undo brain-specific actions (called from agent.undo_action)."""
+    kind = undo_data.get("type")
+    if kind == "concept_create":
+        if _one(cur, "SELECT 1 AS x FROM knowledge_blocks WHERE concept_id = %s", (undo_data["concept_id"],)) or \
+                _one(cur, "SELECT 1 AS x FROM knowledge_concepts WHERE parent_concept_id = %s", (undo_data["concept_id"],)):
+            raise HTTPException(409, "The concept has content now; delete it by hand")
+        cur.execute("DELETE FROM knowledge_concept_projects WHERE concept_id = %s", (undo_data["concept_id"],))
+        cur.execute("DELETE FROM knowledge_concepts WHERE id = %s", (undo_data["concept_id"],))
+    elif kind == "concept_move":
+        cur.execute("UPDATE knowledge_concepts SET parent_concept_id = %s WHERE id = %s",
+                    (undo_data["old_parent_id"], undo_data["concept_id"]))
+    elif kind == "task_create":
+        cur.execute("DELETE FROM task_occurrences WHERE task_id = %s", (undo_data["task_id"],))
+        cur.execute("DELETE FROM task WHERE id = %s", (undo_data["task_id"],))
+    elif kind == "calendar_create":
+        cur.execute("DELETE FROM calendar_item WHERE id = %s", (undo_data["item_id"],))
+    else:
+        return False
+    return True
+
+
+# ---------- session ----------
+
+def _state_fingerprint(cur):
+    """Cheap signature of 'has anything changed?'."""
+    parts = []
+    for sql in (
+        "SELECT MAX(created_at) FROM knowledge_block_revision WHERE source = 'user'",
+        "SELECT MAX(reviewed_at) FROM knowledge_review_log",
+        "SELECT COUNT(*) FROM agent_finding WHERE status IN ('open', 'queued')",
+        "SELECT MAX(COALESCE(resolved_at, created_at)) FROM agent_reminder",
+        "SELECT MAX(COALESCE(undone_at, created_at)) FROM agent_action",
+        "SELECT MAX(finished_at) FROM agent_task",
+    ):
+        cur.execute("SAVEPOINT fp")
+        try:
+            cur.execute(sql)
+            parts.append(str(list(cur.fetchone().values())[0]))
+            cur.execute("RELEASE SAVEPOINT fp")
+        except psycopg2.Error:
+            cur.execute("ROLLBACK TO SAVEPOINT fp")
+            parts.append("-")
+    for sql in ("SELECT MAX(started) FROM pomodoro_focus_log", "SELECT MAX(id) FROM calendar_item"):
+        cur.execute("SAVEPOINT fp")
+        try:
+            cur.execute(sql)
+            parts.append(str(list(cur.fetchone().values())[0]))
+            cur.execute("RELEASE SAVEPOINT fp")
+        except psycopg2.Error:
+            cur.execute("ROLLBACK TO SAVEPOINT fp")
+    return intel_cards.content_hash(*parts)
+
+
+def situation(cur):
+    """Compact report the model starts each session with."""
+    out = {"now": local_now().strftime("%A %Y-%m-%d %H:%M")}
+    out["intel"] = _one(cur, """SELECT (SELECT COUNT(*) FROM knowledge_concepts) AS concepts,
+                                      (SELECT COUNT(*) FROM knowledge_blocks) AS blocks""")
+    out["issues_by_kind"] = {r["kind"]: r["n"] for r in _rows(cur, """
+        SELECT kind, COUNT(*) AS n FROM agent_finding WHERE status IN ('open', 'queued', 'skipped') GROUP BY kind""")}
+    out["recently_edited_by_owner"] = _rows(cur, """
+        SELECT DISTINCT ON (r.block_id) r.block_id, COALESCE(b.name, c.name) AS title, r.created_at
+        FROM knowledge_block_revision r JOIN knowledge_blocks b ON b.id = r.block_id
+        JOIN knowledge_concepts c ON c.id = b.concept_id
+        WHERE r.source = 'user' AND r.created_at > NOW() - INTERVAL '3 days'
+        ORDER BY r.block_id, r.created_at DESC LIMIT 10""")
+    out["your_actions_last_24h"] = _rows(cur, """
+        SELECT kind, summary, status, created_at FROM agent_action
+        WHERE created_at > NOW() - INTERVAL '1 day' ORDER BY created_at DESC LIMIT 15""")
+    out["undone_by_owner_last_30d"] = _rows(cur, """
+        SELECT kind, summary, undone_at FROM agent_action
+        WHERE status = 'undone' AND undone_at > NOW() - INTERVAL '30 days' ORDER BY undone_at DESC LIMIT 15""")
+    out["dismissed_reminders_last_30d"] = [r["text"] for r in _rows(cur, """
+        SELECT text FROM agent_reminder WHERE status = 'dismissed' AND resolved_at > NOW() - INTERVAL '30 days'
+        ORDER BY resolved_at DESC LIMIT 10""")]
+    out["open_reminders"] = [r["text"] for r in _rows(cur, "SELECT text FROM agent_reminder WHERE status = 'open'")]
+    out["writing_queue"] = _one(cur, """SELECT COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+                                              COUNT(*) FILTER (WHERE status = 'in_progress') AS running
+                                       FROM agent_task""")
+    out["local_writer_online"] = _one(cur, """SELECT EXISTS (SELECT 1 FROM knowledge_worker_heartbeat
+                                              WHERE last_seen > NOW() - INTERVAL '10 minutes') AS online""")["online"]
+    out["paused_actions"] = sorted(agent._paused_kinds(cur))
+    out["memory"] = _rows(cur, "SELECT id, text FROM agent_memory ORDER BY id")
+    return out
+
+
+def _execute(cur, name, args, budget):
+    if name not in HANDLERS:
+        raise ToolError(f"unknown tool {name}")
+    if name in WRITE_TOOLS:
+        if budget["writes"] >= MAX_WRITES_PER_SESSION:
+            raise ToolError("write limit for this session reached; call finish")
+        today = _one(cur, """SELECT COUNT(*) AS n FROM agent_action
+                             WHERE source = 'brain' AND created_at >= %s""", (agent._local_day_start(),))["n"]
+        if today >= MAX_ACTIONS_PER_DAY:
+            raise ToolError("daily action limit reached; call finish")
+        if _paused(cur, name):
+            raise ToolError(f"{name} is paused: the owner undid it several times recently")
+    cur.execute("SAVEPOINT tool")
+    try:
+        result = HANDLERS[name](cur, **args)
+        cur.execute("RELEASE SAVEPOINT tool")
+    except ToolError:
+        cur.execute("ROLLBACK TO SAVEPOINT tool")
+        raise
+    except TypeError as e:
+        cur.execute("ROLLBACK TO SAVEPOINT tool")
+        raise ToolError(f"bad arguments: {e}")
+    except psycopg2.Error as e:
+        cur.execute("ROLLBACK TO SAVEPOINT tool")
+        raise ToolError(f"database error: {str(e).splitlines()[0]}")
+    if name in WRITE_TOOLS:
+        budget["writes"] += 1
+    return result
+
+
+def run_session(force=False):
+    """One autonomous session. Returns a summary dict."""
+    conn = agent._conn()
+    cur = agent._dict_cur(conn)
+    try:
+        fp = _state_fingerprint(cur)
+        last = _one(cur, """SELECT fingerprint, started_at FROM agent_session
+                            WHERE status IN ('done', 'skipped') ORDER BY id DESC LIMIT 1""")
+        if not force and last and last["fingerprint"] == fp and \
+                datetime.now(timezone.utc) - last["started_at"] < FORCE_SESSION_EVERY:
+            cur.execute("INSERT INTO agent_session (status, fingerprint, finished_at, summary) "
+                        "VALUES ('skipped', %s, NOW(), 'Nothing changed')", (fp,))
+            conn.commit()
+            return {"status": "skipped"}
+        cur.execute("INSERT INTO agent_session (model, fingerprint) VALUES (%s, %s) RETURNING id", (LLM_MODEL, fp))
+        session_id = cur.fetchone()["id"]
+        conn.commit()
+
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT.format(max_steps=MAX_STEPS, max_writes=MAX_WRITES_PER_SESSION,
+                                                               now=local_now().strftime("%A %Y-%m-%d %H:%M"))},
+            {"role": "user", "content": "SITUATION REPORT:\n" + json.dumps(situation(cur), default=_jsonable,
+                                                                             ensure_ascii=False)},
+        ]
+        conn.commit()
+        budget = {"writes": 0}
+        summary, steps, status, error = None, 0, "done", None
+        try:
+            while steps < MAX_STEPS:
+                reply = chat(messages, TOOLS)
+                calls = reply.get("tool_calls") or []
+                messages.append({"role": "assistant", "content": reply.get("content"),
+                                 **({"tool_calls": [{"id": c["id"], "type": "function",
+                                                     "function": {"name": c["name"], "arguments": c["arguments"]}}
+                                                    for c in calls]} if calls else {})})
+                if not calls:
+                    summary = (reply.get("content") or "").strip()[:500] or summary
+                    break
+                finished = False
+                for c in calls:
+                    steps += 1
+                    args = {}
+                    try:
+                        args = json.loads(c["arguments"] or "{}")
+                        if not isinstance(args, dict):
+                            args = {}
+                            raise ToolError("arguments must be a JSON object")
+                        if c["name"] == "finish":
+                            summary = str(args.get("summary") or "")[:500]
+                            finished = True
+                            result = {"ok": True}
+                        else:
+                            result = _execute(cur, c["name"], args, budget)
+                        conn.commit()
+                    except ToolError as e:
+                        conn.rollback()
+                        result = {"error": str(e)}
+                    except json.JSONDecodeError:
+                        result = {"error": "arguments were not valid JSON"}
+                    text = _clip(json.dumps(result, default=_jsonable, ensure_ascii=False), RESULT_CHARS)
+                    cur.execute("""INSERT INTO agent_session_step (session_id, n, tool, args, result)
+                                   VALUES (%s, %s, %s, %s, %s)""",
+                                (session_id, steps, c["name"], json.dumps(args, default=_jsonable), text))
+                    conn.commit()
+                    messages.append({"role": "tool", "tool_call_id": c["id"], "content": text})
+                if finished:
+                    break
+        except Exception as e:
+            conn.rollback()
+            status, error = "failed", str(e)[:1000]
+        cur.execute("""UPDATE agent_session SET finished_at = NOW(), status = %s, steps = %s, writes = %s,
+                              summary = %s, error = %s WHERE id = %s""",
+                    (status, steps, budget["writes"], summary, error, session_id))
+        conn.commit()
+        return {"status": status, "session_id": session_id, "steps": steps, "writes": budget["writes"],
+                "summary": summary, "error": error}
+    finally:
+        conn.close()
+
+
+def last_session(cur):
+    return _one(cur, """SELECT id, status, started_at, finished_at, steps, writes, summary, error
+                        FROM agent_session WHERE status <> 'skipped' ORDER BY id DESC LIMIT 1""")

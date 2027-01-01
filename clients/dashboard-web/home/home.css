@@ -251,6 +251,13 @@
   color: var(--text-tertiary);
 }
 
+.home-agent__thought {
+  font-size: var(--font-sm);
+  color: var(--text-primary);
+  font-style: italic;
+  padding: 0.1rem 0.1rem 0.2rem;
+}
+
 .home-agent__item {
   display: flex;
   align-items: center;

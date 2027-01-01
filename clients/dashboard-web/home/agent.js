@@ -52,7 +52,7 @@
 
   function status(b) {
     const parts = [];
-    parts.push(b.worker_online ? 'Mac online' : 'Mac offline — writing tasks wait for it');
+    parts.push(b.worker_online ? 'Mac online' : 'Mac offline — long writing waits for it');
     if (b.queued_edits) parts.push(`${b.queued_edits} improvement(s) queued`);
     if (b.paused_kinds && b.paused_kinds.length) parts.push(`paused: ${b.paused_kinds.join(', ')}`);
     return parts.join(' · ');
@@ -112,7 +112,16 @@
     });
 
     if (!items.length) items.push(node('div', 'home-info-item', 'Nothing to report — Intel looks healthy.'));
-    root.replaceChildren(node('div', 'home-agent__status', status(b)), ...items);
+    const head = [node('div', 'home-agent__status', status(b))];
+    const s = b.last_session;
+    if (s && (s.summary || s.error)) {
+      const when = s.finished_at || s.started_at;
+      const text = s.status === 'failed' ? `Last session failed: ${s.error || 'unknown error'}` : s.summary;
+      const row = node('div', 'home-agent__thought', `🧠 ${text}`);
+      row.title = `${s.steps} step(s), ${s.writes} action(s) · ${timeAgo(when)}`;
+      head.push(row);
+    }
+    root.replaceChildren(...head, ...items);
   }
 
   document.addEventListener('DOMContentLoaded', () => {

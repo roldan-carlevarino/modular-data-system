@@ -145,6 +145,7 @@ def migrate():
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS agent_task_status_idx ON agent_task(status, id)")
         cur.execute("ALTER TABLE agent_task ADD COLUMN IF NOT EXISTS before_hash TEXT")
+        cur.execute("ALTER TABLE agent_task ADD COLUMN IF NOT EXISTS instructions TEXT")
         conn.commit()
     finally:
         conn.close()
@@ -498,8 +499,8 @@ def plan(cur):
     return queued
 
 
-def run_cycle():
-    """Detect -> upsert findings -> resolve vanished ones -> plan."""
+def run_cycle(plan_actions=True):
+    """Detect -> upsert findings -> resolve vanished ones -> plan (rule mode)."""
     conn = _conn()
     try:
         cur = _dict_cur(conn)
@@ -527,7 +528,7 @@ def run_cycle():
                 UPDATE agent_reminder SET status = 'done', resolved_at = NOW()
                 WHERE finding_id = ANY(%s) AND status = 'open'
             """, (resolved,))
-        queued = plan(cur)
+        queued = plan(cur) if plan_actions else 0
         conn.commit()
         return {"findings": len(found), "resolved": len(resolved), "queued": queued}
     except Exception:
@@ -538,7 +539,18 @@ def run_cycle():
 
 
 def scheduler_tick(now=None):
+    """Brain mode (OpenAI key set): refresh findings and let the LLM decide, hourly.
+    Rule mode: detect + rule-based planning every DETECT_EVERY."""
+    from routers import agent_brain
     now = now or datetime.now(timezone.utc)
+    if agent_brain.enabled():
+        last = _scheduler.get("last_session")
+        if last is not None and now - last < agent_brain.SESSION_EVERY:
+            return None
+        _scheduler["last_session"] = now
+        _scheduler["last_detect"] = now
+        run_cycle(plan_actions=False)
+        return agent_brain.run_session()
     last = _scheduler["last_detect"]
     if last is not None and now - last < DETECT_EVERY:
         return None
@@ -618,7 +630,8 @@ def build_task(cur, task):
                             for s in siblings) or "(none)"
         prompt = (
             f"TASK: create the first note for the concept below. Start with '# {c['name']}', then a "
-            "clear definition, the key idea/intuition, formulas if relevant and one short example.\n\n"
+            "clear definition, the key idea/intuition, formulas if relevant and one short example.\n"
+            + _instructions(task) + "\n"
             f"CONCEPT PATH: {_concept_path(cur, c['id'])}\n\n"
             f"SIBLING CONCEPTS (for context and language):\n{context}\n"
         )
@@ -658,10 +671,20 @@ def build_task(cur, task):
             "empty sections, add the missing explanation. KEEP all the existing text (fix only obvious "
             "typos) and remove the TODO markers you resolved.\n"
         )
+    if task.get("instructions"):
+        instructions = {
+            "rewrite": "TASK: rewrite this note so it is clearer and easier to remember. Keep every fact and formula.\n",
+            "complete": "TASK: complete this note. KEEP all the existing text (fix only obvious typos).\n",
+        }.get(task["kind"], "") + _instructions(task)
     prompt = (instructions + f"\nCONCEPT PATH: {_concept_path(cur, b['concept_id'])}\n"
               f"BLOCK TYPE: {b['block_type']}\n\nNOTE:\n{body}\n")
     return {"prompt": prompt, "block_id": b["id"], "concept_id": b["concept_id"],
             "before_hash": intel_cards.content_hash(b["content"] or "")}
+
+
+def _instructions(task):
+    text = (task.get("instructions") or "").strip() if isinstance(task, dict) else ""
+    return f"\nSPECIFIC INSTRUCTIONS FROM THE OWNER'S ASSISTANT:\n{text}\n" if text else ""
 
 
 def _line_keep_ratio(old, new):
@@ -714,7 +737,7 @@ def _claim_task(cur, worker_id):
         UPDATE agent_task t SET status = 'in_progress', worker_id = %s, attempts = t.attempts + 1,
                                 claimed_at = NOW()
         FROM nxt WHERE t.id = nxt.id
-        RETURNING t.id, t.finding_id, t.kind, t.attempts
+        RETURNING t.id, t.finding_id, t.kind, t.attempts, t.instructions
     """, (TASK_LEASE_MINUTES, worker_id))
     return cur.fetchone()
 
@@ -753,7 +776,7 @@ def worker_claim(payload: dict = Body(default={})):
 
 def apply_result(cur, task_id, output, model=None):
     """Validate the LLM output and apply it. Returns a dict describing the outcome."""
-    cur.execute("""SELECT id, finding_id, kind, before_hash FROM agent_task
+    cur.execute("""SELECT id, finding_id, kind, before_hash, instructions FROM agent_task
                    WHERE id = %s AND status = 'in_progress' FOR UPDATE""", (task_id,))
     task = cur.fetchone()
     if not task:
@@ -893,6 +916,9 @@ def undo_action(cur, action_id):
             if undo.get("after_hash") and intel_cards.content_hash(row["content"] or "") != undo["after_hash"]:
                 raise HTTPException(409, "You edited this note after the agent created it; delete it by hand")
             cur.execute("DELETE FROM knowledge_blocks WHERE id = %s", (undo["block_id"],))
+    elif kind in ("concept_create", "concept_move", "task_create", "calendar_create"):
+        from routers import agent_brain
+        agent_brain.undo(cur, undo)
     elif "reminder_id" in undo:
         cur.execute("UPDATE agent_reminder SET status = 'dismissed', resolved_at = NOW() WHERE id = %s",
                     (undo["reminder_id"],))
@@ -996,7 +1022,20 @@ def briefing(limit: int = 8):
         """)
         online = cur.fetchone()["online"]
         paused = sorted(_paused_kinds(cur))
+        from routers import agent_brain
+        session = None
+        cur.execute("SAVEPOINT brain_last")
+        try:
+            s = agent_brain.last_session(cur)
+            cur.execute("RELEASE SAVEPOINT brain_last")
+            if s:
+                session = {**s, "started_at": s["started_at"].isoformat(),
+                           "finished_at": s["finished_at"].isoformat() if s["finished_at"] else None}
+        except psycopg2.Error:
+            cur.execute("ROLLBACK TO SAVEPOINT brain_last")
         return {
+            "mode": "brain" if agent_brain.enabled() else "rules",
+            "last_session": session,
             "reminders": reminders,
             "actions": actions,
             "open_findings": counts["open"],
@@ -1041,7 +1080,11 @@ def watch_summary():
 @router.post("/run")
 def run_now():
     """Run a detection/planning cycle immediately."""
+    from routers import agent_brain
     try:
+        if agent_brain.enabled():
+            detected = run_cycle(plan_actions=False)
+            return {**detected, "session": agent_brain.run_session(force=True)}
         result = run_cycle()
         _scheduler["last_detect"] = datetime.now(timezone.utc)
         return result

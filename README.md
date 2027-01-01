@@ -61,7 +61,7 @@ modular-data-system/
 | **Insights** | Cross-module summaries |
 | **Knowledge Engine** | Documents, concepts, embeddings and chat (`/kn`) |
 | **Notes** | Profile-scoped sticky notes (see `docs/notes-api.md`) |
-| **Agent** | Autonomous knowledge agent that completes, fixes and maintains Intel, with undo (see `docs/agent.md`) |
+| **Agent** | Autonomous LLM agent that decides on its own how to improve Intel and your study plan (notes, reminders, tasks, calendar), with undo (see `docs/agent.md`) |
 
 ### Scheduled Jobs (Crons)
 
@@ -176,6 +176,8 @@ python -m unittest discover tests
 | `CARDS_WORKER_OFFLINE_SEC` / `CARDS_OPENAI_MODEL` | Intel cards: seconds without a worker poll before falling back to OpenAI (default 300) / model (default `gpt-4o-mini`) |
 | `CARDS_AUTOGEN_DELAY_MIN` | Minutes after the last edit of an Intel block before its AI cards are regenerated (default 10) |
 | `AGENT_ENABLED` / `AGENT_DETECT_HOURS` / `AGENT_MAX_EDITS_PER_DAY` | Knowledge agent on/off (default 1), cycle period (default 6 h), max LLM edits per day (default 10) |
+| `AGENT_BRAIN` / `AGENT_LLM_MODEL` / `AGENT_SESSION_MINUTES` | LLM-driven agent on/off (default 1, needs `OPENAI_API_KEY`), model (default `gpt-4.1-mini`), session period (default 60) |
+| `AGENT_MAX_STEPS` / `AGENT_MAX_WRITES_PER_SESSION` / `AGENT_MAX_ACTIONS_PER_DAY` | Brain limits (defaults 20 / 6 / 30) |
 | `CARDS_AUTOGEN_POLL_SEC` | How often the API's background scheduler checks the card queue for the OpenAI fallback (default 60, `0` disables) |
 | `CALENDAR_DAY_START_HOUR` / `CALENDAR_DAY_END_HOUR` | Working day window (default 5 / 21) |
 | `CALENDAR_AFTERNOON_HOUR` / `CALENDAR_EVENING_HOUR` | Franja cut-offs (default 12 / 17) |

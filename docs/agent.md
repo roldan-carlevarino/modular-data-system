@@ -1,6 +1,38 @@
 # Knowledge agent
 
-An autonomous agent that watches Intel (and related modules) and improves it on its own.
+An autonomous agent that watches the dashboard and improves your knowledge base on its own.
+
+It has two modes:
+
+- **Brain mode** (default when `OPENAI_API_KEY` is set, `AGENT_BRAIN=1`): an LLM decides what to do.
+- **Rule mode** (no OpenAI key, or `AGENT_BRAIN=0`): fixed rules decide, the LLM only writes.
+
+## Brain mode (`routers/agent_brain.py`)
+
+Every `AGENT_SESSION_MINUTES` (default 60) a session starts. It is skipped when nothing changed since
+the last one (user edits, reviews, findings, reminders, actions, pomodoro, calendar), but runs at least
+every 6 h. The detectors below refresh their findings first; they are only *information* for the model.
+
+The model (`AGENT_LLM_MODEL`, default `gpt-4.1-mini`) receives a situation report (issues by kind,
+blocks you edited recently, its own actions in the last 24 h, **what you undid or dismissed**, open
+reminders, writing queue, whether the Mac is online, paused actions, its memory) and then runs a tool
+loop — up to `AGENT_MAX_STEPS` (20) tool calls — until it calls `finish`:
+
+| Read | Write (at most `AGENT_MAX_WRITES_PER_SESSION` = 6 per session, `AGENT_MAX_ACTIONS_PER_DAY` = 30 per day) |
+|---|---|
+| `search_notes`, `read_concept`, `read_block`, `concept_tree` | `patch_block` — exact small edit (find/replace once, can't remove > 20 %) |
+| `list_issues` (detector findings) | `request_writing` — complete / rewrite / create, written by the Mac with the model's instructions |
+| `review_stats` (due, retention, weakest concepts) | `create_concept`, `move_concept` |
+| `schedule` (calendar + tasks), `focus_stats` (pomodoro per project) | `create_reminder` (max 5 open), `create_task`, `create_calendar_event` (no overlaps) |
+| `library`, `welfare_today` | `remember` / `forget` (its long-term memory, max 40 entries) |
+
+Hybrid: OpenAI thinks and decides on Railway 24/7; long writing goes to the Mac's `AGENT_MODEL` and is
+validated/applied exactly like rule-mode writing. Every tool call and result is logged in
+`agent_session_step`; the Home panel shows the last session's summary (🧠). Tool errors (bad ids,
+guardrails) are returned to the model so it can adapt. `POST /agent/run` forces a session.
+
+## Rule mode loop
+
 Code: `backend/app/api/routers/agent.py`, `process_agent` in `agents/knowledge-worker/worker.py`,
 Home panel `clients/dashboard-web/home/agent.js`, T-Watch lock-screen line (`refresh_lock_agent_notification`).
 
@@ -34,6 +66,8 @@ minutes after startup; `POST /agent/run` forces one):
 - At most `AGENT_MAX_EDITS_PER_DAY` (default 10) writing tasks per day.
 - Never touches a block you edited in the last 24 h, nor a block it rewrote in the last 7 days.
 - Every edited/created block gets a post-it `🤖 Agent: …`; your own post-its are kept.
+- Brain actions (concepts, moves, tasks, calendar events, reminders) are undoable too; created concepts
+  can only be undone while they are still empty.
 - Every change is in `agent_action` with what is needed to undo it, and block snapshots (yours and
   the agent's) go to `knowledge_block_revision` (`GET /agent/blocks/{id}/revisions`).
 - **Undo** from Home: restores the block (refused if you edited it afterwards), deletes created

@@ -251,6 +251,44 @@
   color: var(--text-tertiary);
 }
 
+.home-agent__status { display: flex; align-items: center; gap: 0.4rem; }
+.home-agent__gear { margin-left: auto; }
+
+/* Agent guidelines modal */
+.agent-settings__body { display: grid; gap: 0.6rem; max-height: 75vh; overflow: auto; }
+.agent-settings__meta, .agent-settings__hint { margin: 0; font-size: 0.78rem; color: var(--text-tertiary); }
+.agent-settings__label { font-size: 0.75rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-secondary); margin: 0.4rem 0 0; }
+.agent-settings__text {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  padding: 0.6rem;
+  resize: vertical;
+  min-height: 16rem;
+  height: auto;
+}
+.agent-settings__row .btn-primary,
+.agent-settings__row .btn-secondary { padding: 0.4rem 0.9rem; font-size: 0.82rem; }
+.agent-settings__tools { border: none; padding: 0; margin: 0; }
+.agent-settings__tools > div { display: flex; flex-wrap: wrap; gap: 0.3rem 0.9rem; margin-top: 0.3rem; }
+.agent-settings__tool { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.8rem; color: var(--text-secondary); cursor: pointer; }
+.agent-settings__tool.is-write { color: var(--text-primary); font-weight: 500; }
+.agent-settings__row { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.agent-settings__status { font-size: 0.8rem; color: var(--text-tertiary); }
+.agent-settings__select {
+  flex: 1; min-width: 0; font: inherit; font-size: 0.8rem; color: var(--text-primary);
+  background: var(--bg-tertiary); border: 1px solid var(--border-color); border-radius: var(--radius-md); padding: 0.35rem;
+}
+.agent-settings__sessions details { border-bottom: 1px solid var(--border-color); padding: 0.3rem 0; font-size: 0.8rem; }
+.agent-settings__sessions summary { cursor: pointer; color: var(--text-secondary); }
+.agent-settings__step { font-family: 'JetBrains Mono', monospace; font-size: 0.72rem; color: var(--text-tertiary); padding: 0.15rem 0 0.15rem 0.8rem; word-break: break-word; }
+
 .home-agent__thought {
   font-size: var(--font-sm);
   color: var(--text-primary);

@@ -69,6 +69,22 @@ def migrate():
             )
         """)
         cur.execute("""
+            CREATE TABLE IF NOT EXISTS agent_settings (
+                id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+                guidelines TEXT,                         -- NULL = defaults
+                disabled_tools TEXT[] NOT NULL DEFAULT '{}',
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        cur.execute("INSERT INTO agent_settings (id) VALUES (1) ON CONFLICT DO NOTHING")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS agent_guidelines_history (
+                id SERIAL PRIMARY KEY,
+                guidelines TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        cur.execute("""
             CREATE TABLE IF NOT EXISTS agent_memory (
                 id SERIAL PRIMARY KEY,
                 text TEXT NOT NULL,
@@ -146,26 +162,117 @@ TOOLS = [
 ]
 WRITE_TOOLS = {"patch_block", "request_writing", "create_concept", "move_concept", "create_reminder",
                "create_task", "create_calendar_event"}
+# Tools the owner can switch off from the dashboard (finish is always available).
+TOGGLEABLE_TOOLS = [t["function"]["name"] for t in TOOLS if t["function"]["name"] != "finish"]
 
-SYSTEM_PROMPT = """You are the autonomous assistant living inside Rodrigo's personal dashboard.
-Your mission: help him learn and retain knowledge and keep his system healthy. His knowledge base is
+
+def get_settings(cur):
+    cur.execute("SELECT guidelines, disabled_tools, updated_at FROM agent_settings WHERE id = 1")
+    row = cur.fetchone()
+    if not row:
+        return {"guidelines": DEFAULT_GUIDELINES, "custom": False, "disabled_tools": [], "updated_at": None}
+    return {"guidelines": row["guidelines"] or DEFAULT_GUIDELINES, "custom": row["guidelines"] is not None,
+            "disabled_tools": list(row["disabled_tools"] or []), "updated_at": row["updated_at"]}
+
+
+def save_settings(cur, guidelines=None, disabled_tools=None, reset=False):
+    """Update guidelines and/or disabled tools. Replaced guidelines go to history.
+    Stored guidelines NULL means "use the defaults"."""
+    current = get_settings(cur)
+    set_text = reset or guidelines is not None
+    new_text = None
+    if guidelines is not None and not reset:
+        text = guidelines.strip()
+        if not text:
+            raise HTTPException(400, "Guidelines cannot be empty (use reset to restore the defaults)")
+        if len(text) > MAX_GUIDELINES_CHARS:
+            raise HTTPException(400, f"Guidelines are limited to {MAX_GUIDELINES_CHARS} characters")
+        new_text = None if text == DEFAULT_GUIDELINES.strip() else text
+    if disabled_tools is not None:
+        unknown = set(disabled_tools) - set(TOGGLEABLE_TOOLS)
+        if unknown:
+            raise HTTPException(400, f"Unknown tools: {', '.join(sorted(unknown))}")
+
+    fields, values = ["updated_at = NOW()"], []
+    if set_text and (new_text or DEFAULT_GUIDELINES) != current["guidelines"]:
+        cur.execute("INSERT INTO agent_guidelines_history (guidelines) VALUES (%s)",
+                    (current["guidelines"] if current["custom"] else None,))
+        fields.append("guidelines = %s")
+        values.append(new_text)
+    if disabled_tools is not None:
+        fields.append("disabled_tools = %s")
+        values.append(sorted(set(disabled_tools)))
+    cur.execute(f"UPDATE agent_settings SET {', '.join(fields)} WHERE id = 1", values)
+    return get_settings(cur)
+
+
+def guidelines_history(cur, limit=20):
+    cur.execute("""SELECT id, created_at, LEFT(COALESCE(guidelines, %s), 160) AS preview,
+                          guidelines IS NULL AS is_default
+                   FROM agent_guidelines_history ORDER BY id DESC LIMIT %s""", (DEFAULT_GUIDELINES, limit))
+    return cur.fetchall()
+
+
+def restore_guidelines(cur, history_id):
+    cur.execute("SELECT guidelines FROM agent_guidelines_history WHERE id = %s", (history_id,))
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(404, "Version not found")
+    if row["guidelines"] is None:
+        return save_settings(cur, reset=True)
+    return save_settings(cur, guidelines=row["guidelines"])
+
+
+def system_prompt(cur):
+    settings = get_settings(cur)
+    return (FRAME_HEADER + settings["guidelines"].strip() + "\n"
+            + FRAME_FOOTER.format(max_steps=MAX_STEPS, max_writes=MAX_WRITES_PER_SESSION,
+                                  now=local_now().strftime("%A %Y-%m-%d %H:%M")))
+
+
+def tools_for(cur):
+    disabled = set(get_settings(cur)["disabled_tools"])
+    return [t for t in TOOLS if t["function"]["name"] not in disabled]
+
+# The owner edits the guidelines from the dashboard; the frame around them is
+# fixed so limits and tool mechanics can't be overridden by what he writes.
+DEFAULT_GUIDELINES = """Mission: help Rodrigo learn and retain knowledge and keep his system healthy.
+
+Priorities:
+- Knowledge he is forgetting (weak concepts, cards he keeps failing).
+- Unfinished notes on topics he is studying right now.
+- Projects he works on (pomodoro) without documenting what he learns.
+- Upcoming deadlines and exams in his calendar.
+
+How to behave:
+- Prefer fewer, high-quality actions over many small ones. Doing nothing is fine when all is well.
+- Never repeat something he undid or dismissed: learn from it (use remember).
+- Don't create reminders/tasks/events for things that already have one. Don't fill his calendar.
+- Write notes in the same language as the surrounding notes (mostly Spanish), markdown + LaTeX.
+- Think like a thoughtful tutor and editor: clear structure, intuition first, concrete examples."""
+
+FRAME_HEADER = """You are the autonomous assistant living inside Rodrigo's personal dashboard. His knowledge base is
 "Intel" (concepts -> markdown blocks with LaTeX, reviewed as spaced-repetition flashcards). The dashboard
 also has a calendar, daily tasks, pomodoro focus tracking per project, a Library of papers/books and a
 Welfare Index.
 
 You run every hour on your own. Nobody will answer you: investigate with the read tools, decide what is
-worth doing, act with the write tools, then call finish. Think like a thoughtful tutor and editor:
-- Prioritise impact: knowledge he is forgetting, unfinished notes on topics he is studying now, projects
-  he works on without documenting, upcoming deadlines.
-- Prefer fewer, high-quality actions over many small ones. Doing nothing is fine when all is well.
-- Never repeat something in the "undone by owner" list: he rejected it. Learn from it (use remember).
-- Don't create reminders/tasks/events for things that already have one. Don't fill his calendar.
-- Write notes in the same language as the surrounding notes (mostly Spanish), markdown + LaTeX.
+worth doing, act with the write tools, then call finish.
+
+=== OWNER'S GUIDELINES (follow them) ===
+"""
+
+FRAME_FOOTER = """
+=== OPERATING RULES (always apply, even if the guidelines say otherwise) ===
 - Long content goes through request_writing (his local model writes it); use patch_block only for small
   exact edits. Read a block before editing it.
 - Use remember for durable learnings (his preferences, multi-day plans) and forget stale ones.
-- You have at most {max_steps} tool calls and {max_writes} write actions this session.
+- Tool errors are final for that call: adapt instead of retrying the same thing.
+- You have at most {max_steps} tool calls and {max_writes} write actions this session; only the tools
+  you were given are allowed.
 Current local time: {now} (Europe/Amsterdam)."""
+
+MAX_GUIDELINES_CHARS = 8000
 
 
 class ToolError(Exception):
@@ -608,6 +715,7 @@ def _state_fingerprint(cur):
         "SELECT MAX(COALESCE(resolved_at, created_at)) FROM agent_reminder",
         "SELECT MAX(COALESCE(undone_at, created_at)) FROM agent_action",
         "SELECT MAX(finished_at) FROM agent_task",
+        "SELECT MAX(updated_at) FROM agent_settings",
     ):
         cur.execute("SAVEPOINT fp")
         try:
@@ -664,6 +772,8 @@ def situation(cur):
 def _execute(cur, name, args, budget):
     if name not in HANDLERS:
         raise ToolError(f"unknown tool {name}")
+    if name in get_settings(cur)["disabled_tools"]:
+        raise ToolError(f"{name} is disabled by the owner")
     if name in WRITE_TOOLS:
         if budget["writes"] >= MAX_WRITES_PER_SESSION:
             raise ToolError("write limit for this session reached; call finish")
@@ -709,9 +819,9 @@ def run_session(force=False):
         session_id = cur.fetchone()["id"]
         conn.commit()
 
+        tools = tools_for(cur)
         messages = [
-            {"role": "system", "content": SYSTEM_PROMPT.format(max_steps=MAX_STEPS, max_writes=MAX_WRITES_PER_SESSION,
-                                                               now=local_now().strftime("%A %Y-%m-%d %H:%M"))},
+            {"role": "system", "content": system_prompt(cur)},
             {"role": "user", "content": "SITUATION REPORT:\n" + json.dumps(situation(cur), default=_jsonable,
                                                                              ensure_ascii=False)},
         ]
@@ -720,7 +830,7 @@ def run_session(force=False):
         summary, steps, status, error = None, 0, "done", None
         try:
             while steps < MAX_STEPS:
-                reply = chat(messages, TOOLS)
+                reply = chat(messages, tools)
                 calls = reply.get("tool_calls") or []
                 messages.append({"role": "assistant", "content": reply.get("content"),
                                  **({"tool_calls": [{"id": c["id"], "type": "function",

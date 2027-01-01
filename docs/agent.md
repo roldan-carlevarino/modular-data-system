@@ -26,6 +26,17 @@ loop — up to `AGENT_MAX_STEPS` (20) tool calls — until it calls `finish`:
 | `schedule` (calendar + tasks), `focus_stats` (pomodoro per project) | `create_reminder` (max 5 open), `create_task`, `create_calendar_event` (no overlaps) |
 | `library`, `welfare_today` | `remember` / `forget` (its long-term memory, max 40 entries) |
 
+### Guidelines and allowed actions (Home › Agent › ⚙)
+
+The system prompt is `fixed frame + your guidelines + fixed operating rules`. From the dashboard you
+edit the guidelines (mission, priorities, behaviour — defaults in `agent_brain.DEFAULT_GUIDELINES`)
+and switch individual tools off; disabled tools are not offered to the model and are rejected if it
+calls them. The operating rules and limits can't be overridden from the guidelines. Every change
+keeps the previous version (`agent_guidelines_history`, restorable) and triggers a session on the
+next hourly tick. The same modal lists the last sessions step by step.
+API: `GET/PUT /agent/settings` (`{guidelines, disabled_tools, reset}`), `POST /agent/settings/restore/{id}`,
+`GET /agent/sessions`.
+
 Hybrid: OpenAI thinks and decides on Railway 24/7; long writing goes to the Mac's `AGENT_MODEL` and is
 validated/applied exactly like rule-mode writing. Every tool call and result is logged in
 `agent_session_step`; the Home panel shows the last session's summary (🧠). Tool errors (bad ids,

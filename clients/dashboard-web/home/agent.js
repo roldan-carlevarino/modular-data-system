@@ -58,6 +58,142 @@
     return parts.join(' · ');
   }
 
+  // ---------------------------------------------------------------
+  // Guidelines editor: what the agent should aim for and which actions it may use.
+  // The safety frame (limits, tool mechanics) is fixed on the server.
+  // ---------------------------------------------------------------
+  let modal = null;
+
+  function closeModal() {
+    if (modal) modal.style.display = 'none';
+    document.body.style.overflow = '';
+  }
+
+  function buildModal() {
+    modal = node('div', 'rel-overlay agent-settings');
+    modal.id = 'agentSettingsPanel';
+    modal.style.display = 'none';
+    modal.innerHTML = `
+      <div class="rel-modal healthcare-modal healthcare-modal--large agent-settings__modal" role="dialog"
+           aria-modal="true" aria-labelledby="agentSettingsTitle">
+        <div class="rel-header">
+          <span class="rel-title" id="agentSettingsTitle">Agent guidelines</span>
+          <button class="rel-close" type="button" aria-label="Close">&#x2715;</button>
+        </div>
+        <div class="healthcare-modal-body agent-settings__body">
+          <p class="agent-settings__meta" data-role="meta"></p>
+          <label class="agent-settings__label" for="agentGuidelines">What the agent should aim for and how to behave</label>
+          <textarea id="agentGuidelines" class="agent-settings__text" rows="14" spellcheck="false"></textarea>
+          <p class="agent-settings__hint">Limits, undo and safety rules always apply on top of these guidelines.</p>
+          <fieldset class="agent-settings__tools">
+            <legend class="agent-settings__label">Allowed actions</legend>
+            <div data-role="tools"></div>
+          </fieldset>
+          <div class="agent-settings__row">
+            <button type="button" class="btn-primary" data-action="save">Save</button>
+            <button type="button" class="btn-secondary" data-action="reset">Reset to default</button>
+            <span class="agent-settings__status" data-role="status" aria-live="polite"></span>
+          </div>
+          <div class="agent-settings__row">
+            <select class="agent-settings__select" data-role="history" aria-label="Previous versions"></select>
+            <button type="button" class="btn-secondary" data-action="restore">Restore version</button>
+          </div>
+          <h4 class="agent-settings__label">Recent sessions</h4>
+          <div data-role="sessions" class="agent-settings__sessions"></div>
+        </div>
+      </div>`;
+    document.body.appendChild(modal);
+    modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
+    modal.querySelector('.rel-close').addEventListener('click', closeModal);
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && modal.style.display !== 'none') closeModal();
+    });
+    modal.querySelector('[data-action="save"]').addEventListener('click', () => save());
+    modal.querySelector('[data-action="reset"]').addEventListener('click', () => {
+      if (confirm('Restore the default guidelines? The current ones stay in the version history.')) save({ reset: true });
+    });
+    modal.querySelector('[data-action="restore"]').addEventListener('click', async () => {
+      const id = modal.querySelector('[data-role="history"]').value;
+      if (!id) return;
+      try { fill(await api.post(`/agent/settings/restore/${id}`)); setStatus('Restored'); }
+      catch (err) { setStatus(err.message || 'Restore failed'); }
+    });
+  }
+
+  function setStatus(text) {
+    modal.querySelector('[data-role="status"]').textContent = text;
+  }
+
+  function fill(st) {
+    const l = st.limits;
+    modal.querySelector('[data-role="meta"]').textContent = st.mode === 'brain'
+      ? `LLM-driven · ${l.model} · every ${l.session_minutes} min · up to ${l.max_writes_per_session} actions per session, ${l.max_actions_per_day} per day`
+      : 'Rule mode (no OpenAI key): guidelines and toggles apply once the LLM brain is enabled';
+    modal.querySelector('#agentGuidelines').value = st.guidelines;
+    const tools = modal.querySelector('[data-role="tools"]');
+    tools.replaceChildren(...[...st.tools].sort((a, b) => b.write - a.write).map(t => {
+      const label = node('label', `agent-settings__tool${t.write ? ' is-write' : ''}`);
+      label.title = t.description;
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.value = t.name;
+      cb.checked = !st.disabled_tools.includes(t.name);
+      label.append(cb, node('span', '', t.name.replace(/_/g, ' ')));
+      return label;
+    }));
+    const hist = modal.querySelector('[data-role="history"]');
+    hist.replaceChildren(node('option', '', st.history.length ? 'Previous versions…' : 'No previous versions'),
+      ...st.history.map(h => {
+        const o = node('option', '', `${new Date(h.created_at).toLocaleString()} — ${h.is_default ? 'default' : h.preview}`);
+        o.value = h.id;
+        return o;
+      }));
+    hist.firstChild.value = '';
+  }
+
+  async function save(extra = {}) {
+    const disabled = [...modal.querySelectorAll('[data-role="tools"] input')].filter(cb => !cb.checked).map(cb => cb.value);
+    const body = extra.reset ? { reset: true, disabled_tools: disabled }
+      : { guidelines: modal.querySelector('#agentGuidelines').value, disabled_tools: disabled };
+    try {
+      fill(await api.put('/agent/settings', body));
+      setStatus('Saved — applies from the next session');
+    } catch (err) {
+      setStatus(err.message || 'Save failed');
+    }
+  }
+
+  async function loadSessions() {
+    const box = modal.querySelector('[data-role="sessions"]');
+    try {
+      const sessions = await api.get('/agent/sessions', { query: { limit: 5 } });
+      if (!sessions.length) { box.replaceChildren(node('p', 'agent-settings__hint', 'No sessions yet.')); return; }
+      box.replaceChildren(...sessions.map(s => {
+        const d = document.createElement('details');
+        const sum = node('summary', '', `${timeAgo(s.started_at)} · ${s.status} · ${s.steps} steps · ${s.summary || s.error || ''}`);
+        d.append(sum, ...s.steps_log.map(st => node('div', 'agent-settings__step',
+          `${st.n}. ${st.tool}(${JSON.stringify(st.args || {})}) → ${st.result || ''}`)));
+        return d;
+      }));
+    } catch (err) {
+      box.replaceChildren(node('p', 'agent-settings__hint', 'Could not load sessions.'));
+    }
+  }
+
+  async function openSettings() {
+    if (!modal) buildModal();
+    setStatus('');
+    modal.style.display = 'flex';
+    document.body.style.overflow = 'hidden';
+    try {
+      fill(await api.get('/agent/settings'));
+    } catch (err) {
+      setStatus(err.message || 'Could not load settings');
+    }
+    loadSessions();
+    modal.querySelector('#agentGuidelines').focus();
+  }
+
   async function render() {
     const root = document.getElementById('homeAgent');
     if (!root) return;
@@ -112,7 +248,11 @@
     });
 
     if (!items.length) items.push(node('div', 'home-info-item', 'Nothing to report — Intel looks healthy.'));
-    const head = [node('div', 'home-agent__status', status(b))];
+    const statusRow = node('div', 'home-agent__status', status(b));
+    const gear = button('⚙', 'Agent guidelines and allowed actions', openSettings);
+    gear.classList.add('home-agent__gear');
+    statusRow.append(gear);
+    const head = [statusRow];
     const s = b.last_session;
     if (s && (s.summary || s.error)) {
       const when = s.finished_at || s.started_at;
@@ -135,5 +275,5 @@
     if (typeof visibleInterval === 'function') visibleInterval(render, REFRESH_MS);
   });
 
-  window.homeAgent = { refresh: render };
+  window.homeAgent = { refresh: render, openSettings };
 })();

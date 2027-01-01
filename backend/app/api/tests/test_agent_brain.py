@@ -44,7 +44,8 @@ class AgentBrainTests(unittest.TestCase):
         cls._patch.start()
         conn = real_connect(url)
         cur = conn.cursor()
-        cur.execute("""DROP TABLE IF EXISTS agent_session_step, agent_session, agent_memory, agent_task,
+        cur.execute("""DROP TABLE IF EXISTS agent_settings, agent_guidelines_history,
+                       agent_session_step, agent_session, agent_memory, agent_task,
                        agent_reminder, agent_action, agent_finding, knowledge_block_revision, knowledge_card_gen,
                        knowledge_worker_heartbeat, pomodoro_focus_log, task_occurrences, task,
                        calendar_item, calendar_slot CASCADE""")
@@ -181,6 +182,49 @@ class AgentBrainTests(unittest.TestCase):
         step = self.sql("SELECT result FROM agent_session_step WHERE session_id = %s AND tool = 'create_task'",
                         res["session_id"])[0][0]
         self.assertIn("paused", step)
+
+    def test_guidelines_and_tool_toggles(self):
+        c = self.c
+        st = self.ok(c.get("/agent/settings"))
+        self.assertFalse(st["custom"])
+        self.assertEqual(st["guidelines"], agent_brain.DEFAULT_GUIDELINES)
+        self.assertIn("create_calendar_event", [t["name"] for t in st["tools"]])
+
+        custom = "Misión: prepárame el examen de Estadística del día 20. Nada de tareas nuevas."
+        st = self.ok(c.put("/agent/settings", json={"guidelines": custom,
+                                                     "disabled_tools": ["create_task", "create_calendar_event"]}))
+        self.assertTrue(st["custom"])
+        self.assertEqual(len(st["history"]), 1)
+        self.assertTrue(st["history"][0]["is_default"])
+        self.ok(c.put("/agent/settings", json={"guidelines": "   "}), 400)
+        self.ok(c.put("/agent/settings", json={"disabled_tools": ["rm_rf"]}), 400)
+
+        llm = ScriptedLLM([{"content": None, "tool_calls": [call("create_task", title="x")]},
+                           {"content": None, "tool_calls": [call("finish", summary="ok")]}])
+        seen_tools = []
+        def spy(messages, tools):
+            seen_tools.append([t["function"]["name"] for t in tools])
+            return llm(messages, tools)
+        with patch.object(agent_brain, "chat", spy):
+            res = agent_brain.run_session(force=True)
+        system = llm.seen[0][0]["content"]
+        self.assertIn(custom, system)
+        self.assertIn("OPERATING RULES", system)  # fixed frame can't be edited away
+        self.assertNotIn("create_task", seen_tools[0])
+        self.assertIn("finish", seen_tools[0])
+        step = self.sql("SELECT result FROM agent_session_step WHERE session_id = %s AND tool = 'create_task'",
+                        res["session_id"])[0][0]
+        self.assertIn("disabled by the owner", step)
+        sessions = self.ok(c.get("/agent/sessions?limit=1"))
+        self.assertEqual(sessions[0]["steps_log"][0]["tool"], "create_task")
+
+        # Restore the previous (default) version from history, then custom again via history.
+        st = self.ok(c.post(f"/agent/settings/restore/{st['history'][0]['id']}"))
+        self.assertFalse(st["custom"])
+        self.assertTrue(any(h["preview"].startswith("Misión") for h in st["history"]))
+        st = self.ok(c.put("/agent/settings", json={"reset": True, "disabled_tools": []}))
+        self.assertFalse(st["custom"])
+        self.assertEqual(st["disabled_tools"], [])
 
     def test_write_limit_per_session(self):
         calls = [call("create_reminder", text=f"Recordatorio {i}") for i in range(8)]

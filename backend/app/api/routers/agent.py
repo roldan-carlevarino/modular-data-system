@@ -1041,7 +1041,7 @@ def briefing(limit: int = 8):
             "open_findings": counts["open"],
             "queued_edits": counts["queued"],
             "worker_online": online,
-            "paused_kinds": [KIND_LABELS.get(k, k) for k in paused],
+            "paused_kinds": [KIND_LABELS.get(k, k.replace("_", " ")) for k in paused],
             "last_run": _scheduler["last_detect"].isoformat() if _scheduler["last_detect"] else None,
         }
     finally:
@@ -1090,6 +1090,97 @@ def run_now():
         return result
     except Exception as e:
         raise HTTPException(500, f"Agent cycle failed: {e}")
+
+
+def _settings_out(cur):
+    from routers import agent_brain
+    st = agent_brain.get_settings(cur)
+    return {
+        "guidelines": st["guidelines"],
+        "custom": st["custom"],
+        "default_guidelines": agent_brain.DEFAULT_GUIDELINES,
+        "disabled_tools": st["disabled_tools"],
+        "tools": [{"name": t["function"]["name"], "description": t["function"]["description"],
+                   "write": t["function"]["name"] in agent_brain.WRITE_TOOLS}
+                  for t in agent_brain.TOOLS if t["function"]["name"] in agent_brain.TOGGLEABLE_TOOLS],
+        "history": [{**h, "created_at": h["created_at"].isoformat()} for h in agent_brain.guidelines_history(cur)],
+        "updated_at": st["updated_at"].isoformat() if st["updated_at"] else None,
+        "mode": "brain" if agent_brain.enabled() else "rules",
+        "limits": {"max_steps": agent_brain.MAX_STEPS, "max_writes_per_session": agent_brain.MAX_WRITES_PER_SESSION,
+                   "max_actions_per_day": agent_brain.MAX_ACTIONS_PER_DAY,
+                   "session_minutes": int(agent_brain.SESSION_EVERY.total_seconds() // 60),
+                   "model": agent_brain.LLM_MODEL},
+    }
+
+
+@router.get("/settings")
+def get_agent_settings():
+    """The agent's editable guidelines and allowed tools."""
+    conn = _conn()
+    try:
+        return _settings_out(_dict_cur(conn))
+    finally:
+        conn.close()
+
+
+@router.put("/settings")
+def put_agent_settings(payload: dict = Body(...)):
+    from routers import agent_brain
+    guidelines = payload.get("guidelines")
+    disabled = payload.get("disabled_tools")
+    if guidelines is not None and not isinstance(guidelines, str):
+        raise HTTPException(400, "guidelines must be a string")
+    if disabled is not None and (not isinstance(disabled, list) or not all(isinstance(t, str) for t in disabled)):
+        raise HTTPException(400, "disabled_tools must be a list of tool names")
+    conn = _conn()
+    try:
+        cur = _dict_cur(conn)
+        agent_brain.save_settings(cur, guidelines=guidelines, disabled_tools=disabled, reset=bool(payload.get("reset")))
+        conn.commit()
+        return _settings_out(cur)
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+@router.post("/settings/restore/{history_id}")
+def restore_agent_guidelines(history_id: int):
+    from routers import agent_brain
+    conn = _conn()
+    try:
+        cur = _dict_cur(conn)
+        agent_brain.restore_guidelines(cur, history_id)
+        conn.commit()
+        return _settings_out(cur)
+    except HTTPException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+@router.get("/sessions")
+def list_sessions(limit: int = 10):
+    """Recent brain sessions with their step-by-step log."""
+    conn = _conn()
+    try:
+        cur = _dict_cur(conn)
+        cur.execute("""SELECT id, status, started_at, finished_at, steps, writes, summary, error, model
+                       FROM agent_session WHERE status <> 'skipped' ORDER BY id DESC LIMIT %s""",
+                    (max(1, min(limit, 50)),))
+        sessions = cur.fetchall()
+        out = []
+        for s_ in sessions:
+            cur.execute("""SELECT n, tool, args, LEFT(result, 400) AS result FROM agent_session_step
+                           WHERE session_id = %s ORDER BY n""", (s_["id"],))
+            out.append({**s_, "started_at": s_["started_at"].isoformat(),
+                        "finished_at": s_["finished_at"].isoformat() if s_["finished_at"] else None,
+                        "steps_log": cur.fetchall()})
+        return out
+    finally:
+        conn.close()
 
 
 @router.get("/blocks/{block_id}/revisions")

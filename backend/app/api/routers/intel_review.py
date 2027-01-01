@@ -157,6 +157,7 @@ def migrate():
 def sync_block_cards(cur, block_id, content):
     """Upsert parsed cards for a block and refresh its whole-block card.
     Runs inside the caller's transaction; review history is preserved."""
+    cur = cur.connection.cursor()  # positional rows, whatever cursor the caller uses
     parsed = intel_cards.parse_block_cards(content)
     cur.execute("SELECT card_key, status, source FROM knowledge_card WHERE block_id = %s", (block_id,))
     existing = {r[0]: (r[1], r[2]) for r in cur.fetchall()}

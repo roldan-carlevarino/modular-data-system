@@ -349,6 +349,11 @@ String get_today_water_json() {
     return get_json("/water/today");
 }
 
+// Knowledge agent summary line: {"text": "...", "reminders": n, "edits_today": n}
+String get_agent_watch_json() {
+    return get_json("/agent/watch");
+}
+
 bool add_water_intake(int water_increase, const String &water_event) {
     if (water_increase <= 0) {
         last_api_error = "Invalid water increase";

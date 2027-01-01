@@ -11,6 +11,7 @@ bool end_pomodoro_session();
 String get_current_occurrence_tasks_json();
 String get_today_calendar_json();
 String get_today_water_json();
+String get_agent_watch_json();
 bool add_water_intake(int water_increase, const String &water_event = "watch_quick_add");
 bool set_task_occurrence_completed(int occurrences_id, bool completed);
 String get_last_api_error();

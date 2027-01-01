@@ -55,6 +55,7 @@ static lv_obj_t *lock_time_label = nullptr;
 static lv_obj_t *lock_wifi_label = nullptr;
 static lv_obj_t *lock_battery_label = nullptr;
 static lv_obj_t *lock_water_label = nullptr;
+static lv_obj_t *lock_agent_label = nullptr;
 static lv_obj_t *lock_pending_tasks_label = nullptr;
 static lv_obj_t *lock_current_activity_label = nullptr;
 static lv_obj_t *lock_next_activity_label = nullptr;
@@ -81,6 +82,9 @@ static uint32_t last_water_lock_refresh_ms = 0;
 static const uint32_t WATER_LOCK_REFRESH_MS = BATTERY_SAVER ? 120000 : 30000;
 static String cached_lock_current_activity = "Now: --";
 static String cached_lock_next_activity = "Next: --";
+static String cached_agent_text = "";
+static uint32_t last_agent_lock_refresh_ms = 0;
+static const uint32_t AGENT_LOCK_REFRESH_MS = BATTERY_SAVER ? 300000 : 60000;
 static uint32_t lock_alert_visible_until_ms = 0;
 
 static void load_main_screen(lv_event_t *e);
@@ -97,6 +101,7 @@ static lv_obj_t *create_pomodoro_screen();
 static lv_obj_t *create_settings_screen();
 static void refresh_lock_calendar_notification(bool force = false);
 static void refresh_lock_water_notification(bool force = false);
+static void refresh_lock_agent_notification(bool force = false);
 static void update_lock_brightness();
 static bool is_persistent_screen(lv_obj_t *screen);
 static void delete_if_temporary_screen(lv_obj_t *screen);
@@ -402,6 +407,34 @@ static void refresh_lock_water_notification(bool force) {
     lv_label_set_text_fmt(lock_water_label, "Water: %d ml", cached_water_total);
 
     if (changed) {
+        lock_alert_visible_until_ms = now_ms + LOCK_ALERT_VISIBLE_MS;
+    }
+}
+
+// Knowledge agent: one line with the newest reminder / today's Intel improvements.
+static void refresh_lock_agent_notification(bool force) {
+    if (!is_locked || !lock_agent_label) return;
+
+    const uint32_t now_ms = millis();
+    if (!force && (now_ms - last_agent_lock_refresh_ms) < AGENT_LOCK_REFRESH_MS) return;
+
+    last_agent_lock_refresh_ms = now_ms;
+    if (WiFi.status() != WL_CONNECTED) return;
+
+    yield();
+    const String payload = get_agent_watch_json();
+    yield();
+    if (!payload.length()) return;
+
+    const String text = json_get_string_value(payload, "text");
+    if (!text.length()) return;
+
+    const bool changed = cached_agent_text.length() && text != cached_agent_text;
+    cached_agent_text = text;
+    const String line = "AI: " + text;
+    lv_label_set_text(lock_agent_label, line.c_str());
+
+    if (changed && text != "All good") {
         lock_alert_visible_until_ms = now_ms + LOCK_ALERT_VISIBLE_MS;
     }
 }
@@ -1870,6 +1903,7 @@ static void update_lock_status_labels() {
 #endif
 
     refresh_lock_water_notification();
+    refresh_lock_agent_notification();
     refresh_lock_calendar_notification();
     refresh_lock_pending_tasks();
 }
@@ -1929,6 +1963,15 @@ static lv_obj_t *create_lock_screen() {
     lv_obj_set_style_text_font(lock_battery_label, ui_font(&lv_font_montserrat_14), 0);
     lv_obj_set_style_text_color(lock_battery_label, lv_palette_lighten(LV_PALETTE_GREY, 1), 0);
     lv_obj_align(lock_battery_label, LV_ALIGN_CENTER, SC(52), SC(30));
+
+    lock_agent_label = lv_label_create(screen);
+    lv_label_set_text(lock_agent_label, "");
+    lv_obj_set_style_text_font(lock_agent_label, ui_font(&lv_font_montserrat_14), 0);
+    lv_obj_set_style_text_color(lock_agent_label, lv_palette_lighten(LV_PALETTE_AMBER, 2), 0);
+    lv_label_set_long_mode(lock_agent_label, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(lock_agent_label, SC(220));
+    lv_obj_set_style_text_align(lock_agent_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(lock_agent_label, LV_ALIGN_TOP_MID, 0, SC(34));
 
     lock_water_label = lv_label_create(screen);
     lv_label_set_text(lock_water_label, "Water: -- ml");
@@ -2066,6 +2109,7 @@ static void load_lock_screen(lv_event_t *e) {
     if (lock_screen) {
         refresh_lock_pending_tasks(true);
         refresh_lock_water_notification(true);
+        refresh_lock_agent_notification(true);
         refresh_lock_calendar_notification(true);
         update_lock_status_labels();
         lv_scr_load(lock_screen);

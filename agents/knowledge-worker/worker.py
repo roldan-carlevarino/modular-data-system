@@ -22,6 +22,9 @@ Config via environment variables:
   CAREERS_AUTO   1 to autonomously drive the careers pipeline (default 1)
   CAREERS_INTERVAL_SEC  Seconds between careers cycles (default 21600 = 6h)
   DISCOVER_RESULT_TIMEOUT  Seconds to wait for the backend to validate boards (default 900)
+  AGENT_MODEL    Ollama model for the knowledge agent's writing tasks
+                 (default OLLAMA_MODEL; e.g. qwen3:8b for better reasoning)
+  AGENT_NUM_CTX  Context window for agent tasks (default 8192)
   VOICE_ENABLED  1 to run the wake-word voice mode on this machine (default 0);
                  see voice_mode.py for its own config + requirements-voice.txt.
 
@@ -50,6 +53,8 @@ EMBED_BATCH = int(os.environ.get("EMBED_BATCH", "16"))
 WORKER_ID = os.environ.get("WORKER_ID", socket.gethostname())
 POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "5"))
 MAX_CHUNKS = int(os.environ.get("MAX_CHUNKS", "8"))
+AGENT_MODEL = os.environ.get("AGENT_MODEL", OLLAMA_MODEL)
+AGENT_NUM_CTX = int(os.environ.get("AGENT_NUM_CTX", "8192"))
 
 # Careers autonomy: when on, the worker drives the whole opportunity pipeline on
 # a timer (enqueue discovery -> fetch openings -> queue scoring) with no cron or
@@ -160,18 +165,18 @@ def run_ollama(prompt, interrupt=None):
     return _run_ollama_json(SYSTEM_PROMPT, prompt, interrupt=interrupt)
 
 
-def _run_ollama_json(system, prompt, interrupt=None):
+def _run_ollama_json(system, prompt, interrupt=None, model=None, num_ctx=None, temperature=0.1):
     """Ollama chat with strict JSON output and a custom system prompt.
 
     If `interrupt` (a threading.Event) is given, the response is streamed and
     aborted mid-generation when the event is set, raising JobInterrupted."""
     payload = {
-        "model": OLLAMA_MODEL,
+        "model": model or OLLAMA_MODEL,
         "format": "json",
         "stream": interrupt is not None,
         "think": False,  # qwen3.5 is a thinking model; disable so content isn't empty
         "keep_alive": "30m",
-        "options": {"temperature": 0.1, "num_ctx": OLLAMA_NUM_CTX},
+        "options": {"temperature": temperature, "num_ctx": num_ctx or OLLAMA_NUM_CTX},
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": prompt},
@@ -847,6 +852,54 @@ def process_cards(session):
     return True
 
 
+# ---------------------------------------------------------------------------
+# Knowledge agent: the backend detects what to improve in Intel and sends one
+# writing task at a time (complete / create / rewrite a note). The backend
+# validates and applies the result on its own (every change can be undone).
+# ---------------------------------------------------------------------------
+
+def process_agent(session):
+    """Claim one knowledge-agent task. Returns True if one was handled."""
+    try:
+        r = session.post(f"{API_BASE}/agent/worker/claim", json={"worker_id": WORKER_ID}, timeout=30)
+        r.raise_for_status()
+        task = r.json().get("task")
+    except requests.HTTPError as e:
+        if e.response is not None and e.response.status_code == 401:
+            raise
+        print(f"[agent] claim failed, skipping: {e}")
+        return False
+    except (requests.RequestException, ValueError) as e:
+        print(f"[agent] claim failed, skipping: {type(e).__name__}: {e}")
+        return False
+    if not task:
+        return False
+    task_id = task["id"]
+    print(f"[agent {task_id}] {task.get('kind')} with {AGENT_MODEL}")
+    try:
+        out = _run_ollama_json(task["system_prompt"], task["prompt"], interrupt=INTERRUPT,
+                               model=AGENT_MODEL, num_ctx=AGENT_NUM_CTX, temperature=0.3)
+        rr = session.post(f"{API_BASE}/agent/worker/tasks/{task_id}/result",
+                          json={"output": out, "model": AGENT_MODEL}, timeout=120)
+        rr.raise_for_status()
+        res = rr.json()
+        print(f"[agent {task_id}] " + ("applied" if res.get("applied") else f"not applied: {res.get('reason')}"))
+    except JobInterrupted:
+        print(f"[agent {task_id}] preempted by voice -> released back to queue")
+        try:
+            session.post(f"{API_BASE}/agent/worker/tasks/{task_id}/release", json={}, timeout=30)
+        except Exception as e:  # noqa: BLE001
+            print(f"[warn] could not release agent task {task_id}: {e}")
+    except Exception as e:  # noqa: BLE001
+        print(f"[agent {task_id}] failed: {e}")
+        try:
+            session.post(f"{API_BASE}/agent/worker/tasks/{task_id}/fail",
+                         json={"error": str(e)[:1000]}, timeout=30)
+        except Exception as e2:  # noqa: BLE001
+            print(f"[warn] could not report agent failure {task_id}: {e2}")
+    return True
+
+
 def careers_orchestrate(session):
     """Drive the full opportunity pipeline once: enqueue a discovery pass, fetch
     new openings from every source, and queue anything unscored. The per-job LLM
@@ -921,12 +974,14 @@ def main():
                 except Exception as e:  # noqa: BLE001
                     print(f"[careers] orchestrate error: {e}")
             try:
-                # Priority: chat turns (human waiting) > Intel flashcards
-                # (user-requested) > careers scoring > source discovery >
+                # Priority: chat turns (human waiting) > Intel flashcards >
+                # knowledge agent > careers scoring > source discovery >
                 # extraction > embed backfill.
                 handled = process_chat(holder["session"])
                 if not handled:
                     handled = process_cards(holder["session"])
+                if not handled:
+                    handled = process_agent(holder["session"])
                 if not handled:
                     handled = process_score(holder["session"])
                 if not handled:

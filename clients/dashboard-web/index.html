@@ -55,6 +55,7 @@
   <script defer src="core/core.js"></script>
   <script defer src="home/weather-time.js"></script>
   <script defer src="home/logs.js"></script>
+  <script defer src="home/agent.js"></script>
   <script defer src="home/featured-rss.js"></script>
   <script defer src="home/theme-switcher.js"></script>
   <script defer src="schedule/schedule.js"></script>
@@ -248,13 +249,13 @@
         <div class="box logs">
           <div id="homeRotator" class="home-rotator" aria-label="Home rotating panels">
             <div id="homeRotatorTrack" class="home-rotator-track">
+              <section class="home-rotator-panel" aria-label="Knowledge agent panel">
+                <h3>Agent</h3>
+                <div id="homeAgent" class="home-agent" aria-live="polite"></div>
+              </section>
               <section class="home-rotator-panel" aria-label="Logs panel">
                 <h3>Logs</h3>
                 <ul id="logs" class="log-list"></ul>
-              </section>
-              <section class="home-rotator-panel" aria-label="AI advice panel">
-                <h3>Pandanotisias</h3>
-                <div id="homeAdvice" class="home-info-list"></div>
               </section>
               <section class="home-rotator-panel" aria-label="Focus tips panel">
                 <h3>Focus Tips</h3>

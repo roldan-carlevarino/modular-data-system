@@ -1,10 +1,4 @@
 
-const HOME_ADVICES = [
-  'Prioritize one high-impact task before opening chats.',
-  'If context-switching rises, block 25 minutes of single focus.',
-  'Review tomorrow\'s top 3 outcomes before ending the day.'
-];
-
 const HOME_FOCUS_TIPS = [
   'Use a 50/10 cycle: 50 min focus, 10 min reset.',
   'Turn one vague task into a concrete next action.',
@@ -127,6 +121,15 @@ function initHomeRotator() {
   goToRotatorPanel(0);
   startHomeRotator();
 
+  // Don't slide away while reading/using a panel (e.g. the agent's undo buttons).
+  rotator.addEventListener('mouseenter', () => {
+    if (homeRotatorIntervalId) clearInterval(homeRotatorIntervalId);
+  });
+  rotator.addEventListener('mouseleave', startHomeRotator);
+  rotator.addEventListener('focusin', () => {
+    if (homeRotatorIntervalId) clearInterval(homeRotatorIntervalId);
+  });
+
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       if (homeRotatorIntervalId) clearInterval(homeRotatorIntervalId);
@@ -137,7 +140,6 @@ function initHomeRotator() {
 }
 
 function initHomePanels() {
-  fillInfoList('homeAdvice', HOME_ADVICES);
   fillInfoList('homeFocusTips', HOME_FOCUS_TIPS);
   fillInfoList('homeSystemTips', HOME_SYSTEM_NOTES);
   initHomeRotator();

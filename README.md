@@ -61,6 +61,7 @@ modular-data-system/
 | **Insights** | Cross-module summaries |
 | **Knowledge Engine** | Documents, concepts, embeddings and chat (`/kn`) |
 | **Notes** | Profile-scoped sticky notes (see `docs/notes-api.md`) |
+| **Agent** | Autonomous knowledge agent that completes, fixes and maintains Intel, with undo (see `docs/agent.md`) |
 
 ### Scheduled Jobs (Crons)
 
@@ -79,7 +80,7 @@ Also available as standalone scripts:
 ### Hardware Agents
 
 - **T-Watch / T-Watch Ultra**: LilyGo smartwatch integration with WiFi sync and battery saver mode. Copy `secrets.example.h` to `secrets.h` (git-ignored) and fill in your credentials.
-- **Knowledge worker**: Processes knowledge-engine jobs locally (also generates Intel review cards via Ollama)
+- **Knowledge worker**: Processes knowledge-engine jobs locally (also generates Intel review cards and runs the knowledge agent's writing tasks via Ollama; set `AGENT_MODEL` for a stronger model)
 - **Voice assistant**: Local speech interface to the knowledge chat
 
 ## Getting Started
@@ -174,6 +175,7 @@ python -m unittest discover tests
 | `OPENAI_API_KEY` | OpenAI API key (optional, for AI features; also Intel card generation while the local worker is offline) |
 | `CARDS_WORKER_OFFLINE_SEC` / `CARDS_OPENAI_MODEL` | Intel cards: seconds without a worker poll before falling back to OpenAI (default 300) / model (default `gpt-4o-mini`) |
 | `CARDS_AUTOGEN_DELAY_MIN` | Minutes after the last edit of an Intel block before its AI cards are regenerated (default 10) |
+| `AGENT_ENABLED` / `AGENT_DETECT_HOURS` / `AGENT_MAX_EDITS_PER_DAY` | Knowledge agent on/off (default 1), cycle period (default 6 h), max LLM edits per day (default 10) |
 | `CARDS_AUTOGEN_POLL_SEC` | How often the API's background scheduler checks the card queue for the OpenAI fallback (default 60, `0` disables) |
 | `CALENDAR_DAY_START_HOUR` / `CALENDAR_DAY_END_HOUR` | Working day window (default 5 / 21) |
 | `CALENDAR_AFTERNOON_HOUR` / `CALENDAR_EVENING_HOUR` | Franja cut-offs (default 12 / 17) |

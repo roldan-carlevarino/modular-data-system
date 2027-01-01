@@ -33,6 +33,21 @@ def _extract_title(content):
     return None
 
 
+def _record_revision_safely(cur, block_id, content, name):
+    """Snapshot user edits (the agent uses them for history, undo and to stay
+    away from blocks you are working on)."""
+    cur.execute("SAVEPOINT block_rev")
+    try:
+        cur.execute("""
+            INSERT INTO knowledge_block_revision (block_id, content, name, source)
+            VALUES (%s, %s, %s, 'user')
+        """, (block_id, content, name))
+        cur.execute("RELEASE SAVEPOINT block_rev")
+    except Exception as e:
+        cur.execute("ROLLBACK TO SAVEPOINT block_rev")
+        print(f"[intel] revision not recorded for block {block_id}: {e}")
+
+
 def _sync_cards_safely(cur, block_id, content):
     """Keep review cards in sync with the block; never blocks a save."""
     cur.execute("SAVEPOINT card_sync")
@@ -344,6 +359,7 @@ def update_block_content(block_id: int, payload: dict):
         if cur.rowcount == 0:
             raise HTTPException(404, f"Block {block_id} not found")
 
+        _record_revision_safely(cur, block_id, content, name)
         _sync_cards_safely(cur, block_id, content)
         conn.commit()
 
@@ -397,6 +413,7 @@ def create_block(payload: dict):
                 VALUES (%s, %s)
             """, (block_id, project_id))
 
+        _record_revision_safely(cur, block_id, content, name)
         _sync_cards_safely(cur, block_id, content)
         conn.commit()
 

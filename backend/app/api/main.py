@@ -16,6 +16,7 @@ from routers.tasks import router as tasks_router
 from routers.pomodoro import router as pomodoro_router
 from routers.intel import router as intel_router
 from routers.intel_review import router as intel_review_router, migrate as intel_review_migrate, start_autogen_loop
+from routers.agent import router as agent_router, migrate as agent_migrate, start_agent_loop
 from routers.logs import router as logs_router
 from routers.shopping import router as shopping_router
 from routers.plaza import router as plaza_router
@@ -344,6 +345,11 @@ except Exception as e:
     print(f"[migration] intel_review warning: {e}")
 
 try:
+    agent_migrate()
+except Exception as e:
+    print(f"[migration] agent warning: {e}")
+
+try:
     careers_migrate()
 except Exception as e:
     print(f"[migration] careers warning: {e}")
@@ -357,6 +363,8 @@ except Exception as e:
 async def lifespan(_app):
     # Generates Intel review cards with OpenAI while the local worker is offline.
     start_autogen_loop()
+    # Knowledge agent: detects issues in Intel and improves it on its own.
+    start_agent_loop()
     yield
 
 
@@ -385,6 +393,7 @@ app.include_router(tasks_router, dependencies=_auth)
 app.include_router(pomodoro_router, dependencies=_auth)
 app.include_router(intel_router, dependencies=_auth)
 app.include_router(intel_review_router, dependencies=_auth)
+app.include_router(agent_router, dependencies=_auth)
 app.include_router(logs_router, dependencies=_auth)
 app.include_router(shopping_router, dependencies=_auth)
 app.include_router(plaza_router, dependencies=_auth)

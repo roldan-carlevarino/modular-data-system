@@ -52,7 +52,7 @@ class LLMClientTests(unittest.TestCase):
              patch.object(brain_llm, "LLM_MODEL", "gpt-5.4-mini"):
             brain_llm.chat([{"role": "user", "content": "hi"}], [])
         args = client.chat.completions.create.call_args.kwargs
-        self.assertEqual(args["reasoning_effort"], "low")
+        self.assertEqual(args["reasoning_effort"], "none")
         self.assertNotIn("temperature", args)
 
     def test_older_models_keep_temperature(self):

@@ -59,12 +59,17 @@ def chat(messages, tools):
     """One model turn. Returns {"content", "tool_calls": [{"id", "name", "arguments"}], "usage", "model"}."""
     import openai
     retryable = (openai.RateLimitError, openai.APITimeoutError, openai.APIConnectionError, openai.InternalServerError)
+    use_responses = LLM_MODEL.startswith("gpt-5.4-mini")
     for attempt in range(LLM_MAX_RETRIES + 1):
         try:
-            model_options = ({"reasoning_effort": "none"} if LLM_MODEL.startswith("gpt-5.4-mini")
-                             else {"temperature": 0.2})
-            resp = _get_client().chat.completions.create(
-                model=LLM_MODEL, messages=messages, tools=tools, tool_choice="auto", **model_options)
+            if use_responses:
+                response_tools = [{"type": "function", **tool["function"], "strict": False} for tool in tools]
+                resp = _get_client().responses.create(
+                    model=LLM_MODEL, input=messages, tools=response_tools, tool_choice="auto",
+                    reasoning={"effort": "low"}, store=False, include=["reasoning.encrypted_content"])
+            else:
+                resp = _get_client().chat.completions.create(
+                    model=LLM_MODEL, messages=messages, tools=tools, tool_choice="auto", temperature=0.2)
             break
         except retryable as e:
             if isinstance(e, openai.RateLimitError) and e.code == "insufficient_quota":
@@ -83,6 +88,28 @@ def chat(messages, tools):
             time.sleep(delay)
         except openai.APIStatusError as e:
             raise LLMError(f"OpenAI rejected the request ({e.status_code}): {e.message}") from e
+    if use_responses:
+        usage = resp.usage
+        details = getattr(usage, "input_tokens_details", None) if usage else None
+        result = {
+            "content": resp.output_text or None,
+            "tool_calls": [{"id": item.call_id, "name": item.name, "arguments": item.arguments}
+                           for item in resp.output if item.type == "function_call"],
+            "response_output": [item.to_dict() for item in resp.output],
+            "usage": {"prompt_tokens": usage.input_tokens,
+                      "cached_tokens": (getattr(details, "cached_tokens", 0) or 0) if details else 0,
+                      "completion_tokens": usage.output_tokens} if usage else None,
+            "model": resp.model or LLM_MODEL,
+        }
+        refusals = [part.refusal for item in resp.output if item.type == "message"
+                    for part in item.content if part.type == "refusal"]
+        if resp.status != "completed":
+            result["error"] = f"Model response was {resp.status}; no further action was taken."
+        elif refusals:
+            result["error"] = refusals[0]
+        elif not result["content"] and not result["tool_calls"]:
+            result["error"] = "Model response was empty; no further action was taken."
+        return result
     msg = resp.choices[0].message
     usage = resp.usage
     details = getattr(usage, "prompt_tokens_details", None) if usage else None
@@ -151,4 +178,6 @@ def complete(messages, tools, session_id=None, purpose="session"):
     reply = chat(messages, tools)
     if reply.get("usage"):
         _record(session_id, purpose, reply.get("model") or LLM_MODEL, reply["usage"])
+    if reply.get("error"):
+        raise LLMError(reply["error"], user_message=reply["error"])
     return reply

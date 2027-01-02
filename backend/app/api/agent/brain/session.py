@@ -330,10 +330,14 @@ def _tool_loop(conn, cur, session_id, messages, tools):
                 break
             reply = llm.complete(messages, tools, session_id=session_id)
             calls = reply.get("tool_calls") or []
-            messages.append({"role": "assistant", "content": reply.get("content"),
-                             **({"tool_calls": [{"id": c["id"], "type": "function",
-                                                 "function": {"name": c["name"], "arguments": c["arguments"]}}
-                                                for c in calls]} if calls else {})})
+            responses_api = "response_output" in reply
+            if responses_api:
+                messages.extend(reply["response_output"])
+            else:
+                messages.append({"role": "assistant", "content": reply.get("content"),
+                                 **({"tool_calls": [{"id": c["id"], "type": "function",
+                                                     "function": {"name": c["name"], "arguments": c["arguments"]}}
+                                                    for c in calls]} if calls else {})})
             if not calls:
                 summary = (reply.get("content") or "").strip()[:500] or summary
                 break
@@ -363,7 +367,9 @@ def _tool_loop(conn, cur, session_id, messages, tools):
                                VALUES (%s, %s, %s, %s, %s)""",
                             (session_id, steps, c["name"], json.dumps(args, default=jsonable), text))
                 conn.commit()
-                messages.append({"role": "tool", "tool_call_id": c["id"], "content": text})
+                messages.append({"type": "function_call_output", "call_id": c["id"], "output": text}
+                                if responses_api else
+                                {"role": "tool", "tool_call_id": c["id"], "content": text})
             if finished:
                 break
     except llm.BudgetExceeded as e:

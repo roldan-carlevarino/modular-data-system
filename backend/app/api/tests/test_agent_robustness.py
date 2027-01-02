@@ -1,7 +1,9 @@
 """Robustness of the agent runtime: LLM retries, cost accounting, daily budget, crash recovery,
 cross-process locking and the activity/usage API."""
 import os
+import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from agent import config as agent_config
@@ -44,16 +46,129 @@ def _openai_response(content="ok", prompt_tokens=1000, cached=200, completion_to
     return MagicMock(choices=[MagicMock(message=msg)], usage=usage, model="gpt-4.1-mini-2025-04-14")
 
 
+def _response_item(**data):
+    return SimpleNamespace(**data, to_dict=lambda: data)
+
+
 class LLMClientTests(unittest.TestCase):
-    def test_gpt_54_mini_uses_reasoning_without_temperature(self):
+    def test_gpt_54_mini_uses_stateless_responses_with_reasoning_and_tools(self):
         client = MagicMock()
-        client.chat.completions.create.return_value = _openai_response()
+        reasoning = _response_item(type="reasoning", id="rs_1", encrypted_content="encrypted", summary=[])
+        function = _response_item(type="function_call", id="fc_1", call_id="call_1",
+                                  name="recurring_tasks", arguments='{"query":"Dishes"}')
+        usage = SimpleNamespace(input_tokens=1000, input_tokens_details=SimpleNamespace(cached_tokens=200),
+                                output_tokens=150)
+        client.responses.create.return_value = SimpleNamespace(
+            status="completed", output=[reasoning, function], output_text="", usage=usage, model="gpt-5.4-mini")
+        tools = [{"type": "function", "function": {"name": "recurring_tasks", "description": "Read tasks",
+                                                    "parameters": {"type": "object", "properties": {}}}}]
         with patch.object(brain_llm, "_get_client", return_value=client), \
              patch.object(brain_llm, "LLM_MODEL", "gpt-5.4-mini"):
-            brain_llm.chat([{"role": "user", "content": "hi"}], [])
-        args = client.chat.completions.create.call_args.kwargs
-        self.assertEqual(args["reasoning_effort"], "none")
+            reply = brain_llm.chat([{"role": "user", "content": "hi"}], tools)
+        args = client.responses.create.call_args.kwargs
+        self.assertEqual(args["reasoning"], {"effort": "low"})
+        self.assertFalse(args["store"])
+        self.assertIn("reasoning.encrypted_content", args["include"])
+        self.assertEqual(args["tools"][0]["name"], "recurring_tasks")
+        self.assertFalse(args["tools"][0]["strict"])
         self.assertNotIn("temperature", args)
+        self.assertEqual(reply["tool_calls"], [{"id": "call_1", "name": "recurring_tasks",
+                                                "arguments": '{"query":"Dishes"}'}])
+        self.assertEqual(reply["response_output"], [reasoning.to_dict(), function.to_dict()])
+        self.assertEqual(reply["usage"], {"prompt_tokens": 1000, "cached_tokens": 200, "completion_tokens": 150})
+
+    def test_incomplete_response_is_accounted_for_and_never_used_for_actions(self):
+        client = MagicMock()
+        function = _response_item(type="function_call", id="fc_1", call_id="call_1",
+                                  name="stop_recurring_tasks", arguments='{"task_ids":[6]}')
+        usage = SimpleNamespace(input_tokens=1000, input_tokens_details=SimpleNamespace(cached_tokens=200),
+                                output_tokens=150)
+        client.responses.create.return_value = SimpleNamespace(
+            status="incomplete", output=[function], output_text="", usage=usage, model="gpt-5.4-mini")
+        conn = MagicMock()
+        with (patch.object(brain_llm, "_get_client", return_value=client),
+              patch.object(brain_llm, "LLM_MODEL", "gpt-5.4-mini"),
+              patch.object(brain_llm, "connect", return_value=conn),
+              patch.object(brain_llm, "budget_left", return_value=1),
+              patch.object(brain_llm, "_record") as record):
+            with self.assertRaisesRegex(brain_llm.LLMError, "incomplete"):
+                brain_llm.complete([{"role": "user", "content": "hi"}], [], session_id=1)
+        record.assert_called_once_with(1, "session", "gpt-5.4-mini",
+                                       {"prompt_tokens": 1000, "cached_tokens": 200, "completion_tokens": 150})
+
+    def test_response_tool_loop_preserves_reasoning_and_call_results(self):
+        reason = {"type": "reasoning", "id": "rs_1", "encrypted_content": "encrypted", "summary": []}
+        function = {"type": "function_call", "call_id": "call_1", "name": "recurring_tasks", "arguments": "{}"}
+        first = {"content": None, "tool_calls": [{"id": "call_1", "name": "recurring_tasks", "arguments": "{}"}],
+                 "response_output": [reason, function]}
+        second = {"content": "Done", "tool_calls": [], "response_output": [
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done"}]}]}
+        received = []
+        def complete(messages, tools, **kwargs):
+            received.append(list(messages))
+            return [first, second][len(received) - 1]
+        with patch.object(brain_llm, "complete", side_effect=complete), \
+             patch.object(brain_session, "execute_tool", return_value={"tasks": []}):
+            result = brain_session._tool_loop(MagicMock(), MagicMock(), 1,
+                                              [{"role": "user", "content": "Check tasks"}], [])
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(received[1][1:3], [reason, function])
+        self.assertEqual(received[1][3], {"type": "function_call_output", "call_id": "call_1",
+                                          "output": '{"tasks": []}'})
+
+    def test_responses_sdk_sends_reasoning_and_tool_outputs_across_turns(self):
+        import httpx
+        import openai
+
+        requests = []
+        reason = {"type": "reasoning", "id": "rs_1", "encrypted_content": "encrypted", "summary": []}
+        function = {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                    "name": "recurring_tasks", "arguments": "{}"}
+        message = {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                   "content": [{"type": "output_text", "text": "No active schedules.", "annotations": []}]}
+        def respond(request):
+            requests.append(json.loads(request.content))
+            output = [reason, function] if len(requests) == 1 else [message]
+            return httpx.Response(200, json={
+                "id": "resp_1", "object": "response", "created_at": 1, "status": "completed",
+                "model": "gpt-5.4-mini", "output": output, "parallel_tool_calls": True,
+                "tool_choice": "auto", "tools": [],
+                "usage": {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 200},
+                          "output_tokens": 150, "total_tokens": 1150},
+            })
+        client = openai.OpenAI(api_key="test", http_client=httpx.Client(transport=httpx.MockTransport(respond)))
+        tools = [{"type": "function", "function": {"name": "recurring_tasks", "description": "Read tasks",
+                                                    "parameters": {"type": "object", "properties": {}}}}]
+        messages = [{"role": "user", "content": "Check tasks"}]
+        with patch.object(brain_llm, "_get_client", return_value=client), \
+             patch.object(brain_llm, "LLM_MODEL", "gpt-5.4-mini"):
+            first = brain_llm.chat(messages, tools)
+            messages.extend(first["response_output"])
+            messages.append({"type": "function_call_output", "call_id": "call_1", "output": '{"tasks":[]}'})
+            second = brain_llm.chat(messages, tools)
+        self.assertEqual(requests[1]["input"][1:3], [reason, function])
+        self.assertEqual(requests[1]["input"][3]["call_id"], "call_1")
+        self.assertEqual(second["content"], "No active schedules.")
+
+    def test_independent_verifier_receives_responses_function_decision(self):
+        from agent.brain.tooling import ToolError, ctx
+        from agent.calendar_changes import _verify
+
+        client = MagicMock()
+        decision = {"allowed": False, "operation": "stop_recurring_tasks",
+                    "owner_quote": "Desactiva Dishes", "reason": "Ambiguous task"}
+        function = _response_item(type="function_call", id="fc_1", call_id="call_1",
+                                  name="calendar_intent_decision", arguments=json.dumps(decision))
+        client.responses.create.return_value = SimpleNamespace(
+            status="completed", output=[function], output_text="", usage=None, model="gpt-5.4-mini")
+        with (patch.object(brain_llm, "_get_client", return_value=client),
+              patch.object(brain_llm, "LLM_MODEL", "gpt-5.4-mini"),
+              patch.object(brain_llm, "connect", return_value=MagicMock()),
+              patch.object(brain_llm, "budget_left", return_value=1),
+              patch.dict(ctx, {"trigger": "chat", "owner_messages": ["Desactiva Dishes"]}, clear=True)):
+            with self.assertRaisesRegex(ToolError, "not verified"):
+                _verify("stop_recurring_tasks", {"task_ids": [6]}, {})
+        self.assertEqual(client.responses.create.call_args.kwargs["tools"][0]["name"], "calendar_intent_decision")
 
     def test_older_models_keep_temperature(self):
         client = MagicMock()
@@ -75,7 +190,9 @@ class LLMClientTests(unittest.TestCase):
         client = MagicMock()
         client.chat.completions.create.side_effect = [rate_limited, openai.APITimeoutError(request=request),
                                                       _openai_response("hello")]
-        with patch.object(brain_llm, "_get_client", return_value=client), patch.object(brain_llm.time, "sleep") as sleep:
+        with patch.object(brain_llm, "_get_client", return_value=client), \
+             patch.object(brain_llm, "LLM_MODEL", "gpt-4.1-mini"), \
+             patch.object(brain_llm.time, "sleep") as sleep:
             reply = brain_llm.chat([{"role": "user", "content": "hi"}], [])
         self.assertEqual(reply["content"], "hello")
         self.assertEqual(reply["usage"], {"prompt_tokens": 1000, "cached_tokens": 200, "completion_tokens": 100})
@@ -88,7 +205,8 @@ class LLMClientTests(unittest.TestCase):
         request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
         client = MagicMock()
         client.chat.completions.create.side_effect = openai.APIConnectionError(request=request)
-        with patch.object(brain_llm, "_get_client", return_value=client), patch.object(brain_llm.time, "sleep"):
+        with patch.object(brain_llm, "_get_client", return_value=client), \
+             patch.object(brain_llm, "LLM_MODEL", "gpt-4.1-mini"), patch.object(brain_llm.time, "sleep"):
             with self.assertRaises(brain_llm.LLMError):
                 brain_llm.chat([], [])
         self.assertEqual(client.chat.completions.create.call_count, agent_config.LLM_MAX_RETRIES + 1)
@@ -96,7 +214,8 @@ class LLMClientTests(unittest.TestCase):
         bad = openai.BadRequestError("bad", response=httpx.Response(400, request=request), body=None)
         client.chat.completions.create.reset_mock()
         client.chat.completions.create.side_effect = bad
-        with patch.object(brain_llm, "_get_client", return_value=client):
+        with patch.object(brain_llm, "_get_client", return_value=client), \
+             patch.object(brain_llm, "LLM_MODEL", "gpt-4.1-mini"):
             with self.assertRaises(brain_llm.LLMError):
                 brain_llm.chat([], [])
         self.assertEqual(client.chat.completions.create.call_count, 1)
@@ -109,7 +228,9 @@ class LLMClientTests(unittest.TestCase):
             "quota exhausted", response=httpx.Response(429, request=request), body={"code": "insufficient_quota"})
         client = MagicMock()
         client.chat.completions.create.side_effect = quota_error
-        with patch.object(brain_llm, "_get_client", return_value=client), patch.object(brain_llm.time, "sleep") as sleep:
+        with patch.object(brain_llm, "_get_client", return_value=client), \
+             patch.object(brain_llm, "LLM_MODEL", "gpt-4.1-mini"), \
+             patch.object(brain_llm.time, "sleep") as sleep:
             with self.assertRaises(brain_llm.LLMError) as raised:
                 brain_llm.chat([], [])
         self.assertEqual(client.chat.completions.create.call_count, 1)
@@ -124,7 +245,8 @@ class LLMClientTests(unittest.TestCase):
         error = openai.RateLimitError("limited", response=httpx.Response(429, request=request), body=None)
         client = MagicMock()
         client.chat.completions.create.side_effect = error
-        with patch.object(brain_llm, "_get_client", return_value=client), patch.object(brain_llm.time, "sleep"):
+        with patch.object(brain_llm, "_get_client", return_value=client), \
+             patch.object(brain_llm, "LLM_MODEL", "gpt-4.1-mini"), patch.object(brain_llm.time, "sleep"):
             with self.assertRaises(brain_llm.LLMError) as raised:
                 brain_llm.chat([], [])
         self.assertEqual(client.chat.completions.create.call_count, agent_config.LLM_MAX_RETRIES + 1)

@@ -3,10 +3,18 @@ from agent.brain.tooling import ToolError, ctx, log_brain_action
 from agent.db import fetch_all, fetch_one
 from routers.pomodoro import REST_SECONDS, STUDY_SECONDS
 
+_MAX_SECONDS = 2147483647
+
 
 def _requested():
     if ctx.get("trigger") != "chat" or not ctx.get("owner_messages"):
         raise ToolError("Pomodoro changes require a request from the owner in chat")
+
+
+def _seconds(value, label):
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= _MAX_SECONDS:
+        raise ToolError(f"{label} must be a whole number of seconds between 0 and {_MAX_SECONDS}")
+    return value
 
 
 def _active(cur, lock=False):
@@ -37,11 +45,20 @@ def current(cur):
     """, (session["id"],))
     focus = fetch_one(cur, "SELECT ref_type, ref_id, since FROM pomodoro_focus_now WHERE pomodoro_id = %s",
                       (session["id"],))
+    latest = fetch_all(cur, """SELECT DISTINCT ON (type) type, remaining_seconds
+                               FROM pomodoro_event WHERE pomodoro_id = %s
+                               ORDER BY type, id DESC""", (session["id"],))
+    remaining = {"study": STUDY_SECONDS, "rest": REST_SECONDS}
+    for row in latest:
+        if row["type"] in remaining and row["remaining_seconds"] is not None:
+            remaining[row["type"]] = row["remaining_seconds"]
+    if event and event["type"] in remaining:
+        remaining[event["type"]] = event["remaining_seconds"]
     expectations = fetch_all(cur, """SELECT ref_type, ref_id, weight, to_jsonb(e)->>'details' AS details
                                      FROM pomodoro_expectation e
                                      WHERE pomodoro_id = %s ORDER BY weight DESC""", (session["id"],))
     return {"active": True, "pomodoro_id": session["id"], "started": session["start_time"],
-            "event": event, "focus": focus, "expectations": expectations}
+            "event": event, "remaining_seconds": remaining, "focus": focus, "expectations": expectations}
 
 
 def _log(cur, operation, session_id):
@@ -50,8 +67,10 @@ def _log(cur, operation, session_id):
     return action_id
 
 
-def start(cur, project_id=None):
+def start(cur, project_id=None, study_seconds=None, rest_seconds=None):
     _requested()
+    study_seconds = STUDY_SECONDS if study_seconds is None else _seconds(study_seconds, "study_seconds")
+    rest_seconds = REST_SECONDS if rest_seconds is None else _seconds(rest_seconds, "rest_seconds")
     cur.execute("LOCK TABLE pomodoro_log IN SHARE ROW EXCLUSIVE MODE")
     if _active(cur, lock=True):
         raise ToolError("a Pomodoro is already active; inspect current_pomodoro instead of replacing it")
@@ -59,9 +78,9 @@ def start(cur, project_id=None):
     cur.execute("INSERT INTO pomodoro_log (start_time, status) VALUES (NOW(), 'active') RETURNING id")
     session_id = cur.fetchone()["id"]
     cur.execute("""INSERT INTO pomodoro_event (pomodoro_id, type, started, remaining_seconds)
-                   VALUES (%s, 'study', NOW(), %s)""", (session_id, STUDY_SECONDS))
+                   VALUES (%s, 'study', NOW(), %s)""", (session_id, study_seconds))
     cur.execute("""INSERT INTO pomodoro_event (pomodoro_id, type, started, finished, remaining_seconds)
-                   VALUES (%s, 'rest', NOW(), NOW(), %s)""", (session_id, REST_SECONDS))
+                   VALUES (%s, 'rest', NOW(), NOW(), %s)""", (session_id, rest_seconds))
     if project_id is not None:
         cur.execute("""INSERT INTO pomodoro_expectation (pomodoro_id, ref_type, ref_id, weight)
                        VALUES (%s, %s, %s, 1)""", (session_id, ref_type, ref_id))
@@ -69,8 +88,42 @@ def start(cur, project_id=None):
                    VALUES (%s, %s, %s, NOW())""", (session_id, ref_type, ref_id))
     cur.execute("""INSERT INTO pomodoro_focus_log (pomodoro_id, ref_type, ref_id, started)
                    VALUES (%s, %s, %s, NOW())""", (session_id, ref_type, ref_id))
-    return {"ok": True, "pomodoro_id": session_id, "study_seconds": STUDY_SECONDS,
-            "rest_seconds": REST_SECONDS, "action_id": _log(cur, "start_pomodoro", session_id)}
+    return {"ok": True, "pomodoro_id": session_id, "study_seconds": study_seconds,
+            "rest_seconds": rest_seconds, "action_id": _log(cur, "start_pomodoro", session_id)}
+
+
+def change_time(cur, target, operation, seconds):
+    _requested()
+    if target not in ("study", "rest") or operation not in ("set", "add", "subtract"):
+        raise ToolError("provide a study or rest target and set, add or subtract operation")
+    seconds = _seconds(seconds, "seconds")
+    session = _active(cur, lock=True)
+    if not session:
+        raise ToolError("no Pomodoro is active")
+    active = fetch_one(cur, """SELECT id, type FROM pomodoro_event
+                               WHERE pomodoro_id = %s AND finished IS NULL
+                               ORDER BY id DESC LIMIT 1 FOR UPDATE""", (session["id"],))
+    if not active:
+        raise ToolError("active Pomodoro has no running timer")
+    event = fetch_one(cur, """SELECT id, remaining_seconds,
+                              GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - started))))::bigint AS elapsed
+                              FROM pomodoro_event WHERE pomodoro_id = %s AND type = %s
+                              ORDER BY id DESC LIMIT 1 FOR UPDATE""", (session["id"], target))
+    if not event or event["remaining_seconds"] is None:
+        raise ToolError("the requested timer has no recorded remaining time")
+    running = active["id"] == event["id"]
+    elapsed = event["elapsed"] if running else 0
+    before = max(0, event["remaining_seconds"] - elapsed)
+    after = seconds if operation == "set" else before + seconds if operation == "add" else before - seconds
+    if after < 0:
+        raise ToolError("cannot subtract more than the remaining time")
+    if after + elapsed > _MAX_SECONDS:
+        raise ToolError("requested time exceeds the timer's supported range")
+    cur.execute("UPDATE pomodoro_event SET remaining_seconds = %s WHERE id = %s",
+                (after + elapsed, event["id"]))
+    return {"ok": True, "pomodoro_id": session["id"], "target": target,
+            "remaining_seconds": after, "running": running,
+            "action_id": _log(cur, "change_pomodoro_time", session["id"])}
 
 
 def change_state(cur, target):

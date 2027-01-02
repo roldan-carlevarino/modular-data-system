@@ -84,6 +84,66 @@ class AgentActionsTests(AgentDBTestCase):
         self.assertEqual(self.sql("SELECT status FROM pomodoro_log WHERE id = %s", result["pomodoro_id"]), [("ended",)])
         self.undo(result, 409)
 
+    def test_pomodoro_custom_durations_and_defaults(self):
+        started = self.run_tool("start_pomodoro", study_seconds=1500, rest_seconds=300)
+        current = pomodoro.current_pomodoro()
+        self.assertEqual((started["study_seconds"], started["rest_seconds"]), (1500, 300))
+        self.assertTrue(1498 <= current["study_remaining"] <= 1500)
+        self.assertEqual(current["rest_remaining"], 300)
+        self.run_tool("change_pomodoro_state", target="rest")
+        self.assertTrue(298 <= pomodoro.current_pomodoro()["rest_remaining"] <= 300)
+        self.run_tool("end_pomodoro")
+        default = self.run_tool("start_pomodoro")
+        self.assertEqual((default["study_seconds"], default["rest_seconds"]), (10800, 1800))
+
+    def test_change_remaining_time_preserves_elapsed_and_timer_state(self):
+        self.run_tool("start_pomodoro", study_seconds=1500, rest_seconds=300)
+        self.sql("""UPDATE pomodoro_event SET started = started - INTERVAL '100 seconds'
+                    WHERE type = 'study' AND finished IS NULL""")
+        original_start = self.sql("SELECT started FROM pomodoro_event WHERE type = 'study'")[0][0]
+        changed = self.run_tool("change_pomodoro_time", target="study", operation="set", seconds=180)
+        dashboard = pomodoro.current_pomodoro()
+        self.assertTrue(178 <= dashboard["study_remaining"] <= 180)
+        self.assertEqual(dashboard["rest_remaining"], 300)
+        self.assertEqual(self.sql("SELECT started FROM pomodoro_event WHERE type = 'study'")[0][0], original_start)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM pomodoro_event WHERE type = 'study'")[0][0], 1)
+        self.undo(changed, 409)
+        self.run_tool("change_pomodoro_time", target="study", operation="add", seconds=30)
+        self.run_tool("change_pomodoro_time", target="study", operation="subtract", seconds=10)
+        self.assertTrue(198 <= pomodoro.current_pomodoro()["study_remaining"] <= 200)
+        self.run_tool("change_pomodoro_time", target="rest", operation="add", seconds=120)
+        self.run_tool("change_pomodoro_time", target="rest", operation="subtract", seconds=60)
+        self.assertEqual(self.run_tool("current_pomodoro")["remaining_seconds"]["rest"], 360)
+        self.assertEqual(pomodoro.current_pomodoro()["active_type"], "study")
+        self.run_tool("change_pomodoro_state", target="rest")
+        self.assertTrue(358 <= pomodoro.current_pomodoro()["rest_remaining"] <= 360)
+        self.run_tool("change_pomodoro_time", target="study", operation="set", seconds=0)
+        self.assertEqual(pomodoro.current_pomodoro()["study_remaining"], 0)
+        self.run_tool("change_pomodoro_time", target="study", operation="set", seconds=600)
+        self.assertEqual(pomodoro.current_pomodoro()["study_remaining"], 600)
+        self.run_tool("change_pomodoro_state", target="study")
+        self.assertTrue(598 <= pomodoro.current_pomodoro()["study_remaining"] <= 600)
+
+    def test_timer_duration_rejects_bad_input_without_changes(self):
+        for value in (True, -1, 1.5, 2147483648):
+            with self.subTest(value=value), self.assertRaises(ToolError):
+                self.run_tool("start_pomodoro", study_seconds=value)
+        with self.assertRaisesRegex(ToolError, "no Pomodoro"):
+            self.run_tool("change_pomodoro_time", target="study", operation="set", seconds=10)
+        self.run_tool("start_pomodoro", rest_seconds=300)
+        for args in ({"target": "other", "operation": "set", "seconds": 1},
+                     {"target": "rest", "operation": "subtract", "seconds": 301},
+                     {"target": "rest", "operation": "add", "seconds": True},
+                     {"target": "rest", "operation": "add", "seconds": 2147483647}):
+            with self.subTest(args=args), self.assertRaises(ToolError):
+                self.run_tool("change_pomodoro_time", **args)
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        with patch.dict(ctx, {"trigger": "hourly"}, clear=True), self.assertRaises(ToolError):
+            brain_session.execute_tool(cur, "change_pomodoro_time",
+                                       {"target": "rest", "operation": "set", "seconds": 10}, {"writes": 0})
+        self.db.rollback()
+        self.assertEqual(pomodoro.current_pomodoro()["rest_remaining"], 300)
+
     def test_pomodoro_rejects_unprompted_and_missing_session(self):
         cur = self.db.cursor(cursor_factory=RealDictCursor)
         with patch.dict(ctx, {"trigger": "hourly"}, clear=True), self.assertRaises(ToolError):
@@ -121,10 +181,11 @@ class AgentActionsTests(AgentDBTestCase):
 
     def test_chat_session_can_start_timer_and_record_weight(self):
         self.sql("INSERT INTO agent_message (role, text) VALUES ('owner', %s)",
-                 "Start a Pomodoro and record my weight as 72 kg.")
+                 "Start a 25-minute Pomodoro with a 5-minute break and record my weight as 72 kg.")
         script = ScriptedLLM([
             {"content": None, "tool_calls": [call("current_pomodoro")]},
-            {"content": None, "tool_calls": [call("start_pomodoro"), call("log_weight", weight=72)]},
+            {"content": None, "tool_calls": [call("start_pomodoro", study_seconds=1500, rest_seconds=300),
+                                             call("log_weight", weight=72)]},
             {"content": None, "tool_calls": [call("reply", text="Done."),
                                             call("finish", summary="Started timer and recorded weight.")]},
         ])
@@ -132,7 +193,25 @@ class AgentActionsTests(AgentDBTestCase):
             session = brain_session.run_session(force=True, trigger="chat")
         self.assertEqual(session["status"], "done")
         self.assertEqual(self.sql("SELECT status FROM pomodoro_log"), [("active",)])
+        self.assertEqual(self.sql("SELECT remaining_seconds FROM pomodoro_event WHERE type = 'rest'"), [(300,)])
         self.assertEqual(self.sql("SELECT weight FROM weight_log"), [(72,)])
+
+    def test_chat_session_can_adjust_a_paused_timer(self):
+        self.run_tool("start_pomodoro", rest_seconds=300)
+        self.sql("INSERT INTO agent_message (role, text) VALUES ('owner', %s)",
+                 "Add five minutes to the break.")
+        script = ScriptedLLM([
+            {"content": None, "tool_calls": [call("current_pomodoro")]},
+            {"content": None, "tool_calls": [call("change_pomodoro_time", target="rest",
+                                                  operation="add", seconds=300)]},
+            {"content": None, "tool_calls": [call("reply", text="Done."),
+                                            call("finish", summary="Adjusted break.")]},
+        ])
+        with patch.object(brain_llm, "chat", script):
+            session = brain_session.run_session(force=True, trigger="chat")
+        self.assertEqual(session["status"], "done")
+        current = pomodoro.current_pomodoro()
+        self.assertEqual((current["active_type"], current["rest_remaining"]), ("study", 600))
 
     def test_weight_and_partial_wellbeing_with_safe_undo(self):
         weight = self.run_tool("log_weight", weight=72.4)

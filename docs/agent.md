@@ -47,7 +47,7 @@ loop — up to `AGENT_MAX_STEPS` (20) tool calls — until it calls `finish`:
 | `list_issues` (detector findings) | `request_writing` — complete / rewrite (→ **proposal**) / create (direct), written by the Mac with the model's instructions |
 | `review_stats` (due, retention, weakest concepts) | `create_concept`; `move_concept` (→ **proposal**) |
 | `list_review_cards`, `read_review_card`, `get_review_settings` | create, edit, suspend, reactivate, regenerate or delete cards; update review settings |
-| `schedule` (calendar + tasks), `recurring_tasks`, `find_calendar_events`, `calendar_templates`, `calendar_series`, `focus_stats`, `current_pomodoro`, `projects` | `create_reminder`, `create_task`, calendar actions, start/switch/focus/end Pomodoro |
+| `schedule` (calendar + tasks), `recurring_tasks`, `find_calendar_events`, `calendar_templates`, `calendar_series`, `focus_stats`, `current_pomodoro`, `projects` | `create_reminder`, `create_task`, calendar actions, start/adjust/switch/focus/end Pomodoro |
 | `library` (search/status), `read_library_item` (summary, your notes, highlights) | `link_concept_project` (metadata only) |
 | `search_sources` (Knowledge Engine chunks, to ground what it writes) | `remember` / `forget` (its long-term memory, max 40 entries) |
 | `welfare_today`, `health`, `gym_exercises`, `gym_history`, `mental_today`, `health_menu`, `shopping_list` | water, weight, wellbeing, weekly menu, meal tracking, shopping and gym set actions |
@@ -57,9 +57,10 @@ Some module reads return `unavailable` if their tables do not exist; gym and Hea
 report database errors explicitly. Gym sets use the existing gym log and cannot
 overwrite an existing set number; undo refuses if a recorded set has since been changed.
 Healthcare edits require a chat request and can be undone unless the affected record has changed since.
-Pomodoro controls also require a chat request; real-time timer actions cannot be undone. They use the
-dashboard's existing 3-hour study and 30-minute rest timers. The dashboard refreshes its timer periodically
-to reflect changes made elsewhere.
+Pomodoro controls also require a chat request; real-time timer actions cannot be undone. The agent can
+set study and rest durations when starting, and set, add or subtract remaining time on either timer
+without switching it. These changes apply only to that session; defaults remain 3 hours study and
+30 minutes rest. The dashboard refreshes its timer periodically to reflect changes made elsewhere.
 There is no separate per-session write limit or daily brain-action limit. `AGENT_MAX_STEPS` still limits
 tool calls per session, and the daily AI spending limit remains in effect. The former
 `AGENT_MAX_WRITES_PER_SESSION` and `AGENT_MAX_ACTIONS_PER_DAY` environment variables are no longer used.

@@ -165,9 +165,19 @@ _CATALOGUE = {
                           "required": ["set_number"]}}}, ["routine_exercise_id", "sets"]),
     "start_pomodoro": ("act", pomodoro.start, "Start a Pomodoro only at the owner's request in chat. "
                        "Inspect current_pomodoro first; never replace an active session. project_id is optional; "
-                       "inspect projects and ask if ambiguous. This dashboard uses 3 hours study and 30 minutes rest; "
-                       "do not promise a different duration. Real-time timer actions cannot be undone.",
-                       {"project_id": I}, []),
+                       "inspect projects and ask if ambiguous. Optional study_seconds and rest_seconds set durations "
+                       "for this session only; omit unspecified values to use the defaults of 3 hours and 30 minutes. "
+                       "Convert requested minutes or hours to whole seconds. Cannot be undone.",
+                       {"project_id": I, "study_seconds": I, "rest_seconds": I}, []),
+    "change_pomodoro_time": ("act", pomodoro.change_time, "Change the remaining time of the current session's "
+                             "study or rest timer at the owner's request. Inspect current_pomodoro first. "
+                             "Use set for an exact remaining time, add or subtract for relative adjustments; "
+                             "seconds is a nonnegative whole number. Convert minutes or hours to seconds. "
+                             "Ask if the target or whether the requested time is remaining is unclear. "
+                             "Does not switch timers or change future sessions. Cannot be undone.",
+                             {"target": {"type": "string", "enum": ["study", "rest"]},
+                              "operation": {"type": "string", "enum": ["set", "add", "subtract"]},
+                              "seconds": I}, ["target", "operation", "seconds"]),
     "change_pomodoro_state": ("act", pomodoro.change_state, "At the owner's request switch the active Pomodoro "
                               "between study and rest. This pauses one timer and starts the other; it is not a full "
                               "pause. Inspect current_pomodoro first. Cannot be undone.",
@@ -340,6 +350,7 @@ UI_TEXT = {
     "log_water": ("Water intake", "Record an explicitly reported amount or completion of today's water goal."),
     "log_gym_sets": ("Gym sets", "Record reported exercise sets in the gym log."),
     "start_pomodoro": ("Start Pomodoro", "Start a requested Pomodoro."),
+    "change_pomodoro_time": ("Change timer duration", "Adjust remaining study or rest time for the current session."),
     "change_pomodoro_state": ("Switch timer", "Switch between study and rest."),
     "change_pomodoro_focus": ("Change focus", "Change the current Pomodoro focus."),
     "end_pomodoro": ("End Pomodoro", "End the current Pomodoro."),

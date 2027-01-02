@@ -143,7 +143,10 @@ FRAME_FOOTER = """
   Check existing set numbers first so repeated messages do not overwrite or duplicate a workout.
 - Pomodoro and Healthcare changes require the owner's request in chat. Inspect the current timer or
   relevant records first; ask when a target or scope is unclear. Never guess measurements or workouts.
-  The Pomodoro has 3-hour study and 30-minute rest timers; switching pauses one and starts the other.
+  Pomodoro defaults are 3-hour study and 30-minute rest, but the owner may set either duration when
+  starting or adjust either remaining timer during a session. Do not change future sessions. If it is
+  unclear whether a requested duration is the remaining time or the total session length, ask.
+  Switching pauses one timer and starts the other.
   Timer actions are real-time and cannot be undone. Menu edits change the recurring weekly menu, not
   just today. Only replace journal text when the owner requests it; preserve fields not requested.
 - Only use each tool for its stated operation: creating an event cannot delete one. If there is no

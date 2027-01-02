@@ -27,7 +27,7 @@
         const items = await api.get('/agent/actions', { query: { limit: PAGE, ...(lastId ? { before_id: lastId } : {}) } });
         if (!items.length && !lastId) {
           cardEl.replaceWith(UI.emptyState({ icon: 'activity', title: 'No changes yet',
-            text: 'Everything the agent changes shows up here, and you can undo it.' }));
+            text: 'Agent changes appear here. Some real-time or irreversible actions cannot be undone.' }));
           return;
         }
         items.forEach(a => list.append(C.actionRow(a, reset)));

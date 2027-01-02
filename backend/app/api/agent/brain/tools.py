@@ -9,6 +9,8 @@ Categories drive limits and the settings UI:
 from agent.brain import read_tools as r
 from agent.brain import write_tools as w
 from agent import gym
+from agent import healthcare
+from agent import pomodoro_control as pomodoro
 from agent import review_cards as review
 
 S, I, N = {"type": "string"}, {"type": "integer"}, {"type": "number"}
@@ -65,6 +67,7 @@ _CATALOGUE = {
                         "include_inactive": {"type": "boolean"}, "offset": I}, []),
     "focus_stats": ("read", r.t_focus_stats, "Pomodoro focus hours per project and how many Intel blocks document "
                     "each one.", {"days": I}, []),
+    "current_pomodoro": ("read", pomodoro.current, "Current Pomodoro, timer, focus and expectations.", {}, []),
     "projects": ("read", r.t_projects, "Active projects with recent focus hours and linked Intel concepts.", {}, []),
     "library": ("read", r.t_library, "Library items (papers, books, courses...): recent ones, or search by text / "
                 "filter by status (e.g. reading, done, to_read).", {"query": S, "status": S, "limit": I}, []),
@@ -85,6 +88,9 @@ _CATALOGUE = {
                     "the last 30 days; use date YYYY-MM-DD for a specific day. Follow next_offset for more pages. "
                     "Inspect the target date and exercise before logging to avoid duplicating sets.",
                     {"date": S, "routine_exercise_id": I, "limit": I, "offset": I}, []),
+    "mental_today": ("read", healthcare.mental_today, "Today's full wellbeing entries including the journal.", {}, []),
+    "health_menu": ("read", healthcare.menu, "Weekly menu and today's meal completion.", {}, []),
+    "shopping_list": ("read", healthcare.shopping, "Shopping list and available items.", {}, []),
     "math_stats": ("read", r.t_math_stats, "Mental-math trainer: recent sessions and weakest operations.", {}, []),
     "careers": ("read", r.t_careers, "Job search: active applications (status, deadlines), best unreviewed "
                 "opportunities by fit (with skill gaps) and the owner's skills.", {}, []),
@@ -157,6 +163,45 @@ _CATALOGUE = {
                       "sets": {"type": "array", "items": {"type": "object",
                           "properties": {"set_number": I, "weight": N, "reps": I, "rir": I, "notes": S},
                           "required": ["set_number"]}}}, ["routine_exercise_id", "sets"]),
+    "start_pomodoro": ("act", pomodoro.start, "Start a Pomodoro only at the owner's request in chat. "
+                       "Inspect current_pomodoro first; never replace an active session. project_id is optional; "
+                       "inspect projects and ask if ambiguous. This dashboard uses 3 hours study and 30 minutes rest; "
+                       "do not promise a different duration. Real-time timer actions cannot be undone.",
+                       {"project_id": I}, []),
+    "change_pomodoro_state": ("act", pomodoro.change_state, "At the owner's request switch the active Pomodoro "
+                              "between study and rest. This pauses one timer and starts the other; it is not a full "
+                              "pause. Inspect current_pomodoro first. Cannot be undone.",
+                              {"target": {"type": "string", "enum": ["study", "rest"]}}, ["target"]),
+    "change_pomodoro_focus": ("act", pomodoro.change_focus, "At the owner's request change the active Pomodoro's "
+                              "focus to a known project/task ID, or omit project_id for manual focus. Inspect "
+                              "projects first; ask if ambiguous. Cannot be undone.", {"project_id": I}, []),
+    "end_pomodoro": ("act", pomodoro.end, "End the active Pomodoro only when the owner requests it. "
+                     "Inspect current_pomodoro first. This ends and records the session; cannot be undone.", {}, []),
+    "log_weight": ("act", healthcare.log_weight, "Record the owner's explicitly reported weight in kg today; "
+                   "do not infer values or dates.", {"weight": N}, ["weight"]),
+    "update_mental": ("act", healthcare.update_mental, "Change only explicitly reported fields in today's "
+                      "wellbeing log. Inspect mental_today first. Stress is 1-5, sleep_hours is 0-24, "
+                      "journal_note replaces the existing text; never invent or paraphrase private notes.",
+                      {"sleep_hours": N, "stress": I, "journal_note": S}, []),
+    "set_menu": ("act", healthcare.set_menu, "At the owner's request set or delete one weekly menu entry. "
+                 "Inspect health_menu first; weekday is Monday=0, Sunday=6. This is a recurring weekly menu, "
+                 "not a one-day meal. Ask if that scope is unclear.",
+                 {"weekday": I, "occurrence": {"type": "string", "enum": ["morning", "afternoon", "evening"]},
+                  "operation": {"type": "string", "enum": ["set", "delete"]}, "name": S},
+                 ["weekday", "occurrence", "operation"]),
+    "set_meal_completion": ("act", healthcare.set_meal, "Set today's meal completion to an explicitly requested "
+                            "true or false; inspect health_menu first. Do not infer completion.",
+                            {"occurrence": {"type": "string", "enum": ["morning", "afternoon", "evening"]},
+                             "completed": {"type": "boolean"}}, ["occurrence", "completed"]),
+    "change_shopping": ("act", healthcare.change_shopping, "Add or remove exactly one explicitly requested item "
+                        "from the shopping list; inspect shopping_list first and use its exact item name when removing.",
+                        {"item": S, "operation": {"type": "string", "enum": ["add", "remove"]}},
+                        ["item", "operation"]),
+    "change_gym_set": ("act", healthcare.change_gym_set, "Update or delete exactly one existing gym set when "
+                       "explicitly requested. Inspect gym_history first to identify set_id; ask if ambiguous. "
+                       "Update only reported fields, leave the rest unchanged. Deletion removes that set.",
+                       {"set_id": I, "operation": {"type": "string", "enum": ["update", "delete"]},
+                        "weight": N, "reps": I, "rir": I, "notes": S}, ["set_id", "operation"]),
     "create_calendar_event": ("act", w.t_create_calendar_event, "Create a one-time event only if the owner requested it. Overlaps are allowed and "
                               "returned in conflicts; tell the owner about them and suggest adjustments. "
                               "conflict_count and conflicts_omitted indicate when not all are listed.",
@@ -261,6 +306,7 @@ UI_TEXT = {
     "calendar_templates": ("Weekly templates", "Read recurring weekly calendar templates."),
     "calendar_series": ("Recurring series", "Read recurring calendar series and their latest edits."),
     "focus_stats": ("Focus time", "Pomodoro hours per project."),
+    "current_pomodoro": ("Current Pomodoro", "Inspect the current timer and focus."),
     "projects": ("Projects", "Active projects, focus time and linked concepts."),
     "library": ("Library", "Papers and books you are reading or have read."),
     "read_library_item": ("Library details", "Summaries, your reading notes and highlights."),
@@ -269,6 +315,9 @@ UI_TEXT = {
     "health": ("Health data", "Gym, water, weight, sleep and stress journal, menu."),
     "gym_exercises": ("Gym exercises", "Find available routines and their exercises."),
     "gym_history": ("Gym history", "Inspect logged workouts, exercises and sets."),
+    "mental_today": ("Wellbeing entry", "Read today's sleep, stress and journal entry."),
+    "health_menu": ("Weekly menu", "Read the weekly menu and today's meal tracking."),
+    "shopping_list": ("Shopping list", "Read the shopping list and available items."),
     "math_stats": ("Math trainer", "Mental-math sessions and weakest operations."),
     "careers": ("Careers", "Applications, deadlines and matching opportunities."),
     "news": ("News", "Top articles from your RSS feeds."),
@@ -290,6 +339,16 @@ UI_TEXT = {
     "update_review_settings": ("Change review settings", "Change requested spaced-repetition settings."),
     "log_water": ("Water intake", "Record an explicitly reported amount or completion of today's water goal."),
     "log_gym_sets": ("Gym sets", "Record reported exercise sets in the gym log."),
+    "start_pomodoro": ("Start Pomodoro", "Start a requested Pomodoro."),
+    "change_pomodoro_state": ("Switch timer", "Switch between study and rest."),
+    "change_pomodoro_focus": ("Change focus", "Change the current Pomodoro focus."),
+    "end_pomodoro": ("End Pomodoro", "End the current Pomodoro."),
+    "log_weight": ("Log weight", "Record an explicitly reported weight."),
+    "update_mental": ("Update wellbeing", "Update explicitly requested sleep, stress or journal fields."),
+    "set_menu": ("Change weekly menu", "Change or remove a requested recurring weekly meal."),
+    "set_meal_completion": ("Track meals", "Set today's requested meal completion."),
+    "change_shopping": ("Change shopping list", "Add or remove a requested shopping item."),
+    "change_gym_set": ("Edit gym sets", "Update or remove a specific recorded set."),
     "create_calendar_event": ("Calendar blocks", "Create requested events after an independent intent check."),
     "create_recurring_event": ("Recurring calendar events", "Create requested repeating events after an independent intent check."),
     "edit_recurring_event": ("Edit recurring events", "Edit a requested calendar series after an independent intent check."),

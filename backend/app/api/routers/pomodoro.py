@@ -142,6 +142,7 @@ def _active_pomodoro_id(cur):
         WHERE status = 'active'
         ORDER BY start_time DESC
         LIMIT 1
+        FOR UPDATE
     """)
     row = cur.fetchone()
     if not row:

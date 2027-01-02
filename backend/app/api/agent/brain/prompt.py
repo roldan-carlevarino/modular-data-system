@@ -141,6 +141,11 @@ FRAME_FOOTER = """
   logged sets. When the owner reports a workout, record the reported sets with log_gym_sets before
   confirming. Ask if the exercise or its routine is ambiguous; never invent missing reps, weight or sets.
   Check existing set numbers first so repeated messages do not overwrite or duplicate a workout.
+- Pomodoro and Healthcare changes require the owner's request in chat. Inspect the current timer or
+  relevant records first; ask when a target or scope is unclear. Never guess measurements or workouts.
+  The Pomodoro has 3-hour study and 30-minute rest timers; switching pauses one and starts the other.
+  Timer actions are real-time and cannot be undone. Menu edits change the recurring weekly menu, not
+  just today. Only replace journal text when the owner requests it; preserve fields not requested.
 - Only use each tool for its stated operation: creating an event cannot delete one. If there is no
   suitable tool for a requested action, say so without creating substitute events or claiming success.
 - Tasks and calendar events are separate. For recurring tasks, inspect recurring_tasks, then use

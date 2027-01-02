@@ -87,6 +87,12 @@ def undo_action(cur, action_id):
     elif kind == "gym_sets_create":
         from agent.gym import undo_sets
         undo_sets(cur, undo)
+    elif kind == "healthcare_record":
+        from agent.healthcare import undo_record
+        undo_record(cur, undo)
+    elif kind == "healthcare_shopping":
+        from agent.healthcare import undo_shopping
+        undo_shopping(cur, undo)
     elif kind == "calendar_recurrence_create":
         _undo_recurrence_create(cur, undo)
     elif kind == "calendar_move":

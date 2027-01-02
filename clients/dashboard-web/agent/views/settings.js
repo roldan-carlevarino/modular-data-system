@@ -9,7 +9,7 @@
   const CATEGORIES = [
     ['read', 'Read', 'Look at your dashboard. No side effects.'],
     ['propose', 'Propose', 'Suggest changes to your notes, concept tree, profile and goals — applied only if you accept.'],
-    ['act', 'Act', 'Change things directly (reminders, tasks, calendar, new concepts). Every change can be undone.'],
+    ['act', 'Act', 'Change things directly. Some real-time or irreversible actions cannot be undone.'],
     ['communicate', 'Communicate & remember', 'Weekly review and the agent\'s own long-term memory. Replying in chat is always allowed.'],
   ];
 

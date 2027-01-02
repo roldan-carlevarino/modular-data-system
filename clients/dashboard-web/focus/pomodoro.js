@@ -7,6 +7,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let projectMap    = {};     // id -> project object
     let focusPanelOpen = false;
     let timerSyncedAt = 0;      // Date.now() when pomState remaining values were last synced
+    let syncVersion = 0;
 
 
     // DOM
@@ -33,6 +34,10 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     loadTodayPomodoros();
     visibleInterval(loadTodayPomodoros, 60000);
+    const focusTab = document.getElementById('tab3');
+    const syncVisibleFocus = () => { if (focusTab?.checked) checkCurrentPomodoro(); };
+    visibleInterval(syncVisibleFocus, 10000);
+    focusTab?.addEventListener('change', syncVisibleFocus);
 
     // ── Load projects from API ───────────────────────────────────
     async function loadProjects() {
@@ -214,10 +219,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 body: JSON.stringify({ contents: [] })
             });
             if (res.ok) {
-                stopTimer();
                 focusPanelOpen = false;
-                startForm.style.display      = 'block';
-                activePomodoro.style.display = 'none';
+                await checkCurrentPomodoro();
                 loadTodayPomodoros();
             }
         } catch (e) { console.error(e); }
@@ -225,9 +228,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // ── Core functions ───────────────────────────────────────────
     async function checkCurrentPomodoro() {
+        const version = ++syncVersion;
         try {
             const res  = await fetch(`${POMODORO_API_BASE}/pomodoro/current`);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
+            if (version !== syncVersion) return;
             if (data && data.pomodoro_id) {
                 pomState = {
                     pomodoroId:     data.pomodoro_id,
@@ -244,6 +250,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 startLocalTimer();
             } else {
                 pomState = null;
+                focusPanelOpen = false;
                 startForm.style.display      = 'block';
                 activePomodoro.style.display = 'none';
                 stopTimer();

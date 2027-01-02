@@ -32,7 +32,7 @@ The agent is always on. A session starts when:
 Only one session runs at a time (in-process lock + a `running` row check). The scheduler ticks every
 20 s. API: `POST /agent/chat {text}`, `GET /agent/chat?after_id=` (`{messages, thinking}`).
 
-The model (`AGENT_LLM_MODEL`, default `gpt-4.1-mini`) receives a situation report (issues by kind,
+The model (`AGENT_LLM_MODEL`, default `gpt-5.4-mini`, with low reasoning effort) receives a situation report (issues by kind,
 blocks you edited recently, its own actions in the last 24 h, **what you undid or dismissed**, open
 reminders, writing queue, whether the Mac is online, paused actions, its memory) and then runs a tool
 loop — up to `AGENT_MAX_STEPS` (20) tool calls — until it calls `finish`:

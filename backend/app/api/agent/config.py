@@ -46,7 +46,7 @@ MAX_PENDING_PROPOSALS = 10
 PAUSE_AFTER_UNDOS = 3                      # undone/rejected this many times in 30 days -> paused
 
 # --- brain sessions ---
-LLM_MODEL = os.getenv("AGENT_LLM_MODEL", "gpt-4.1-mini")
+LLM_MODEL = os.getenv("AGENT_LLM_MODEL", "gpt-5.4-mini")
 SESSION_EVERY = timedelta(minutes=_env("AGENT_SESSION_MINUTES", 60, int))
 FORCE_SESSION_EVERY = timedelta(hours=6)   # run even if nothing changed
 MAX_STEPS = _env("AGENT_MAX_STEPS", 20, int)
@@ -64,6 +64,7 @@ LLM_MAX_RETRIES = _env("AGENT_LLM_MAX_RETRIES", 3, int)
 DAILY_BUDGET_USD = _env("AGENT_DAILY_BUDGET_USD", 5.0, float)
 # USD per 1M tokens (input, cached input, output). Unknown models use AGENT_LLM_PRICE_* or gpt-4.1 prices.
 PRICES = {
+    "gpt-5.4-mini": (0.75, 0.075, 4.50),
     "gpt-4.1": (2.00, 0.50, 8.00),
     "gpt-4.1-mini": (0.40, 0.10, 1.60),
     "gpt-4.1-nano": (0.10, 0.025, 0.40),

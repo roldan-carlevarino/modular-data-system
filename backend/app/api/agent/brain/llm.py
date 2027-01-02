@@ -61,8 +61,10 @@ def chat(messages, tools):
     retryable = (openai.RateLimitError, openai.APITimeoutError, openai.APIConnectionError, openai.InternalServerError)
     for attempt in range(LLM_MAX_RETRIES + 1):
         try:
+            model_options = ({"reasoning_effort": "low"} if LLM_MODEL.startswith("gpt-5.4-mini")
+                             else {"temperature": 0.2})
             resp = _get_client().chat.completions.create(
-                model=LLM_MODEL, messages=messages, tools=tools, tool_choice="auto", temperature=0.2)
+                model=LLM_MODEL, messages=messages, tools=tools, tool_choice="auto", **model_options)
             break
         except retryable as e:
             if isinstance(e, openai.RateLimitError) and e.code == "insufficient_quota":

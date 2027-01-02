@@ -45,6 +45,26 @@ def _openai_response(content="ok", prompt_tokens=1000, cached=200, completion_to
 
 
 class LLMClientTests(unittest.TestCase):
+    def test_gpt_54_mini_uses_reasoning_without_temperature(self):
+        client = MagicMock()
+        client.chat.completions.create.return_value = _openai_response()
+        with patch.object(brain_llm, "_get_client", return_value=client), \
+             patch.object(brain_llm, "LLM_MODEL", "gpt-5.4-mini"):
+            brain_llm.chat([{"role": "user", "content": "hi"}], [])
+        args = client.chat.completions.create.call_args.kwargs
+        self.assertEqual(args["reasoning_effort"], "low")
+        self.assertNotIn("temperature", args)
+
+    def test_older_models_keep_temperature(self):
+        client = MagicMock()
+        client.chat.completions.create.return_value = _openai_response()
+        with patch.object(brain_llm, "_get_client", return_value=client), \
+             patch.object(brain_llm, "LLM_MODEL", "gpt-4.1-mini"):
+            brain_llm.chat([{"role": "user", "content": "hi"}], [])
+        args = client.chat.completions.create.call_args.kwargs
+        self.assertEqual(args["temperature"], 0.2)
+        self.assertNotIn("reasoning_effort", args)
+
     def test_retries_transient_errors_then_succeeds(self):
         import httpx
         import openai
@@ -142,6 +162,7 @@ class LLMClientTests(unittest.TestCase):
         # Longest prefix wins: gpt-4.1-mini is not priced as gpt-4.1.
         self.assertEqual(brain_llm.price_for("gpt-4.1-mini"), agent_config.PRICES["gpt-4.1-mini"])
         self.assertEqual(brain_llm.price_for("unknown-model"), agent_config.PRICES["gpt-4.1"])
+        self.assertAlmostEqual(brain_llm.cost_usd("gpt-5.4-mini-2026-03-17", usage), 0.45 + 0.03 + 0.45)
 
 
 class UsageLLM(ScriptedLLM):

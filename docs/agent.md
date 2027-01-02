@@ -4,7 +4,7 @@ An autonomous agent that watches the dashboard and improves your knowledge base 
 
 **It never edits your notes on its own.** Changes to an existing Intel block (completions, rewrites,
 link fixes, small patches) and moves in the concept tree become **proposals** you accept or reject
-(Agent › Inbox). Everything else — reminders, tasks, calendar blocks, new concepts and the first
+(Agent › Inbox). Other actions — reminders, tasks, calendar events, new concepts and the first
 note of an empty concept (marked with a `🤖` post-it) — it does directly, and you can undo it.
 
 It has two modes:
@@ -42,7 +42,7 @@ loop — up to `AGENT_MAX_STEPS` (20) tool calls — until it calls `finish`:
 | `search_notes`, `read_concept`, `read_block`, `concept_tree` | `patch_block` — **proposes** an exact small edit (find/replace once, can't remove > 20 %) |
 | `list_issues` (detector findings) | `request_writing` — complete / rewrite (→ **proposal**) / create (direct), written by the Mac with the model's instructions |
 | `review_stats` (due, retention, weakest concepts) | `create_concept`; `move_concept` (→ **proposal**) |
-| `schedule` (calendar + tasks), `focus_stats` (pomodoro per project), `projects` | `create_reminder` (max 5 open), `create_task`, `create_calendar_event`, `create_recurring_event`, `reschedule_calendar_event` |
+| `schedule` (calendar + tasks), `calendar_templates`, `focus_stats` (pomodoro per project), `projects` | `create_reminder` (max 5 open), `create_task`, calendar actions |
 | `library` (search/status), `read_library_item` (summary, your notes, highlights) | `link_concept_project` (metadata only) |
 | `search_sources` (Knowledge Engine chunks, to ground what it writes) | `remember` / `forget` (its long-term memory, max 40 entries) |
 | `welfare_today`, `health` (gym, water, weight, sleep/stress, menu) | `log_water`, `reply` (chat) |
@@ -61,8 +61,22 @@ environment variable is no longer used.
   amount or intent is unclear. Undo adds a compensating log entry rather than removing later entries.
   The water panel and welfare index refresh when you open Healthcare.
 - Calendar events may overlap; both are kept and conflicts are reported. Events can last up to 24
-  hours. Moving an existing event is restricted to chat sessions, with the prompt requiring your
-  explicit request; this is not a separate server-enforced confirmation dialog.
+  hours. Calendar writes run directly only when requested in chat and independently checked against
+  the current owner message. A second model call verifies the operation and details; malformed,
+  unavailable or inconclusive checks fail closed. There is also a deterministic guard against using
+  creation to satisfy a removal-only request. These checks reduce errors, but an LLM can still make
+  mistakes. The extra verification uses the configured model and contributes to the AI budget.
+- The agent can inspect old weekly templates and stop selected templates and matching future events.
+  Legacy events have no template provenance: matches use title, weekday, time, duration and kind, so
+  they can include manually created events. The check must find that the owner requested all matching
+  future events; otherwise the agent should ask. Specific IDs may be excluded. Past events and newer
+  recurrence series are not removed. Calendar changes during verification abort the action; undo restores
+  the recorded rows only if safe. The calendar API and cron must be deployed together for their shared lock.
+- Deleting one calendar event is a separate action. Deleting a generated occurrence leaves its newer
+  recurrence series active; the deleted occurrence does not reappear, and undo restores its link if unchanged.
+- Historical undo pauses from the old unverified calendar tools no longer prevent checked calendar
+  actions. Repeated undo of checked actions can still pause the corresponding tool; explicitly disabled
+  tools remain disabled. Checked actions count toward the daily action limit.
 - Recurring events support daily, weekly (one or more weekdays), monthly and yearly frequencies,
   intervals and an end date or no end date. Monthly/yearly dates that do not exist in a month/year
   (such as February 31 or February 29 in a non-leap year) are skipped. Occurrences are generated

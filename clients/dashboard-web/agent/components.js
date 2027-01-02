@@ -12,7 +12,8 @@
   // ---------- labels ----------
 
   const SOURCE = {
-    rule: ['Rules', 'neutral'], llm: ['Mac writer', 'neutral'], brain: ['AI', 'accent'], proposal: ['Approved by you', 'success'],
+    rule: ['Rules', 'neutral'], llm: ['Mac writer', 'neutral'], brain: ['AI', 'accent'],
+    brain_calendar: ['AI · checked', 'accent'], proposal: ['Approved by you', 'success'],
   };
   const ACTION_ICON = {
     reminder: 'bell', create: 'file', complete: 'file', rewrite: 'file', fix_link: 'link', patch_block: 'edit',

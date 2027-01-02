@@ -14,6 +14,7 @@ LOOKAHEAD_DAYS = 7  # populate today + next 6 days
 def _apply_template_for_day(cur, target_day: date):
     """Create calendar items from the weekly template for a single day.
     Returns the number of items created."""
+    cur.execute("SELECT pg_advisory_xact_lock(%s)", (7_400_009,))
     weekday = target_day.weekday()
 
     cur.execute(

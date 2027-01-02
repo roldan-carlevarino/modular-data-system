@@ -135,6 +135,13 @@ def t_schedule(cur, days=3):
     return {"events": events, "tasks": tasks}
 
 
+def t_calendar_templates(cur):
+    return fetch_all(cur, """
+        SELECT id, day_of_week, start_hour, start_minute, duration_minutes, title, item_kind, active
+        FROM calendar_weekly_template ORDER BY day_of_week, start_hour, start_minute, id
+    """)
+
+
 def t_focus_stats(cur, days=7):
     days = max(1, min(int(days or 7), 90))
     return fetch_all(cur, """

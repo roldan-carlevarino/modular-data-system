@@ -1,8 +1,10 @@
 import json
 import os
+import runpy
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 from psycopg2.extras import RealDictCursor
@@ -14,6 +16,8 @@ from agent import rules as agent_rules
 from agent.brain import llm as brain_llm
 from agent.brain import prompt as brain_prompt
 from agent.brain import session as brain_session
+from agent.brain.tooling import ToolError, ctx
+from agent import calendar_changes
 from routers.tz import local_today
 
 
@@ -30,6 +34,31 @@ class RecurrenceRuleTests(unittest.TestCase):
         self.assertFalse(occurs_on(date(2024, 2, 29), None, "yearly", 1, [], date(2027, 2, 28)))
         self.assertTrue(occurs_on(date(2024, 2, 29), None, "yearly", 1, [], date(2028, 2, 29)))
         self.assertFalse(occurs_on(date(2027, 1, 1), date(2027, 1, 4), "daily", 1, [], date(2027, 1, 5)))
+
+    def test_calendar_verification_fails_closed(self):
+        message = "Crea una cita mañana a las 10"
+        def decision(allowed=True, operation="create_calendar_event", quote=message):
+            return {"tool_calls": [{"name": "calendar_intent_decision", "arguments": json.dumps(
+                {"allowed": allowed, "operation": operation, "owner_quote": quote, "reason": "unclear"})}]}
+        with patch.dict(ctx, {"trigger": "chat", "owner_messages": [message]}, clear=True):
+            with patch.object(brain_llm, "complete", return_value=decision()) as verifier:
+                calendar_changes._verify("create_calendar_event", {}, {})
+                self.assertEqual(verifier.call_args.kwargs["purpose"], "calendar_verification")
+            for response in (decision(False), decision(operation="stop_weekly_templates"),
+                             decision(quote="not in the message"), decision(quote="C"), {"tool_calls": []},
+                             {"tool_calls": [{"name": "calendar_intent_decision", "arguments": "{"}]}):
+                with self.subTest(response=response), patch.object(brain_llm, "complete", return_value=response):
+                    with self.assertRaises(ToolError):
+                        calendar_changes._verify("create_calendar_event", {}, {})
+            with patch.object(brain_llm, "complete", side_effect=brain_llm.LLMError("unavailable")):
+                with self.assertRaises(ToolError):
+                    calendar_changes._verify("create_calendar_event", {}, {})
+        with patch.dict(ctx, {"trigger": "hourly"}, clear=True):
+            with self.assertRaises(ToolError):
+                calendar_changes._verify("create_calendar_event", {}, {})
+        with patch.dict(ctx, {"trigger": "chat", "owner_messages": ["Borra desayunos y no crear nada"]}, clear=True):
+            with self.assertRaises(ToolError):
+                calendar_changes._verify("create_calendar_event", {}, {})
 
 
 @unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "set TEST_DATABASE_URL to run against Postgres")
@@ -53,6 +82,17 @@ class AgentSessionWriteTests(AgentDBTestCase):
 
 @unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "set TEST_DATABASE_URL to run against Postgres")
 class AgentCalendarAndWaterTests(AgentDBTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._calendar_check = patch("agent.calendar_changes._verify", return_value={"reason": "test"})
+        cls._calendar_check.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._calendar_check.stop()
+        super().tearDownClass()
+
     def test_log_water_amount_goal_and_undo(self):
         from routers.water import _ensure_water_tables
 
@@ -296,7 +336,188 @@ class AgentCalendarAndWaterTests(AgentDBTestCase):
 
 
 @unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "set TEST_DATABASE_URL to run against Postgres")
+class VerifiedCalendarTests(AgentDBTestCase):
+    def run_tool(self, name, request, **args):
+        def verify(messages, tools, **kwargs):
+            payload = json.loads(messages[-1]["content"])
+            return {"tool_calls": [{"name": "calendar_intent_decision", "arguments": json.dumps(
+                {"allowed": True, "operation": payload["operation"], "owner_quote": request, "reason": ""})}]}
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        try:
+            with patch.dict(ctx, {"trigger": "chat", "owner_messages": [request]}, clear=True), \
+                    patch.object(brain_llm, "complete", side_effect=verify):
+                result = brain_session.execute_tool(cur, name, args, {"writes": 0})
+            self.db.commit()
+            return result
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def test_deletion_request_never_creates_substitute_event(self):
+        tomorrow = (local_today() + timedelta(days=1)).isoformat()
+        self.sql("INSERT INTO agent_message (role, text) VALUES ('owner', 'Elimina todos los desayunos futuros')")
+        llm = ScriptedLLM([
+            {"content": None, "tool_calls": [call("create_calendar_event", title="Delete Breakfast session",
+                                                   date=tomorrow, start="05:30", duration_minutes=30)]},
+            {"content": None, "tool_calls": [call("finish", summary="Could not create an event.")]},
+        ])
+        with patch.object(brain_llm, "chat", llm):
+            result = brain_session.run_session(force=True)
+        step = json.loads(self.sql("""SELECT result FROM agent_session_step WHERE session_id = %s
+                                      AND tool = 'create_calendar_event'""", result["session_id"])[0][0])
+        self.assertIn("no event was created", step["error"])
+        self.assertFalse(self.sql("SELECT id FROM calendar_item WHERE title LIKE '%%Delete Breakfast%%'"))
+
+    def test_chat_creates_after_independent_check_without_approval(self):
+        tomorrow = (local_today() + timedelta(days=1)).isoformat()
+        request = "Crea una cita mañana a las 11"
+        self.sql("INSERT INTO agent_message (role, text) VALUES ('owner', %s)", request)
+        llm = ScriptedLLM([
+            {"content": None, "tool_calls": [call("create_calendar_event", title="Cita",
+                                                   date=tomorrow, start="11:00")]},
+            {"content": None, "tool_calls": [call("calendar_intent_decision", allowed=True,
+                                                   operation="create_calendar_event",
+                                                   owner_quote=request, reason="Clear request")]},
+            {"content": None, "tool_calls": [call("finish", summary="Event created.")]},
+        ])
+        with patch.object(brain_llm, "chat", llm):
+            session = brain_session.run_session(force=True)
+        self.assertEqual(session["status"], "done")
+        step = json.loads(self.sql("""SELECT result FROM agent_session_step WHERE session_id = %s
+                                      AND tool = 'create_calendar_event'""", session["session_id"])[0][0])
+        self.assertTrue(step["ok"])
+        self.assertTrue(self.sql("SELECT id FROM calendar_item WHERE id = %s", step["item_id"]))
+        self.assertEqual(json.loads(llm.seen[1][-1]["content"])["current_owner_messages"], [request])
+
+    def test_clear_request_creates_directly_and_is_undoable(self):
+        tomorrow = (local_today() + timedelta(days=1)).isoformat()
+        request = "Crea una cita mañana a las 10"
+        result = self.run_tool("create_calendar_event", request, title="Cita", date=tomorrow, start="10:00")
+        self.assertTrue(self.sql("SELECT id FROM calendar_item WHERE id = %s", result["item_id"]))
+        self.assertEqual(self.sql("SELECT source FROM agent_action WHERE id = %s", result["action_id"])[0][0],
+                         "brain_calendar")
+        self.assertEqual(self.sql("SELECT undo->'verification'->>'owner_quote' FROM agent_action WHERE id = %s",
+                                  result["action_id"])[0][0], request)
+        self.assertFalse(self.sql("SELECT id FROM agent_proposal WHERE kind = 'calendar_change'"))
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"))
+        self.assertFalse(self.sql("SELECT id FROM calendar_item WHERE id = %s", result["item_id"]))
+
+    def test_delete_recurring_occurrence_directly_and_undo(self):
+        from routers import calendar_recurrence
+
+        future = local_today() + timedelta(days=4)
+        item = self.sql("""INSERT INTO calendar_item
+            (item_kind, title, duration_minutes, start_minute, start_time, end_time, featured)
+            VALUES ('note', 'Appointment', 30, 0, %s::date + time '08:00', %s::date + time '08:30', FALSE)
+            RETURNING id""", future, future)[0][0]
+        series = self.sql("""INSERT INTO calendar_recurrence
+            (title, start_date, start_minute, duration_minutes, frequency, interval_count, weekdays)
+            VALUES ('Appointment', %s, 480, 30, 'daily', 1, '{}') RETURNING id""", future)[0][0]
+        self.sql("""INSERT INTO calendar_recurrence_occurrence (recurrence_id, occurrence_date, item_id)
+                    VALUES (%s, %s, %s)""", series, future, item)
+        result = self.run_tool("delete_calendar_event", f"Borra únicamente el evento ID {item}", item_id=item)
+        self.assertFalse(self.sql("SELECT id FROM calendar_item WHERE id = %s", item))
+        self.assertIsNone(self.sql("""SELECT item_id FROM calendar_recurrence_occurrence
+                                      WHERE recurrence_id = %s AND occurrence_date = %s""", series, future)[0][0])
+        with self.db.cursor() as cur:
+            calendar_recurrence.materialize_day(cur, future)
+        self.db.commit()
+        self.assertFalse(self.sql("SELECT id FROM calendar_item WHERE id = %s", item))
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"))
+        self.assertEqual(self.sql("""SELECT item_id FROM calendar_recurrence_occurrence
+                                     WHERE recurrence_id = %s AND occurrence_date = %s""", series, future)[0][0], item)
+        self.assertTrue(self.sql("SELECT active FROM calendar_recurrence WHERE id = %s", series)[0][0])
+
+    def test_stop_weekly_templates_keeps_past_manual_exclusions_and_new_series(self):
+        future = local_today() + timedelta(days=7)
+        past = future - timedelta(days=14)
+        template = self.sql("""INSERT INTO calendar_weekly_template
+            (day_of_week, start_hour, start_minute, duration_minutes, title, item_kind)
+            VALUES (%s, 5, 30, 30, 'Breakfast', 'note') RETURNING id""", future.weekday())[0][0]
+        def item(day):
+            return self.sql("""INSERT INTO calendar_item
+                (item_kind, title, duration_minutes, start_minute, start_time, end_time, featured)
+                VALUES ('note', 'Breakfast', 30, 30, %s::date + time '05:30', %s::date + time '06:00', FALSE)
+                RETURNING id""", day, day)[0][0]
+        past_id, future_id, manual_id, recurring_id = item(past), item(future), item(future), item(future)
+        series_id = self.sql("""INSERT INTO calendar_recurrence
+            (title, start_date, start_minute, duration_minutes, frequency, interval_count, weekdays)
+            VALUES ('Breakfast', %s, 330, 30, 'daily', 1, '{}') RETURNING id""", future)[0][0]
+        self.sql("""INSERT INTO calendar_recurrence_occurrence (recurrence_id, occurrence_date, item_id)
+                    VALUES (%s, %s, %s)""", series_id, future, recurring_id)
+        result = self.run_tool("stop_weekly_templates",
+                               f"Elimina todos los desayunos futuros, también los manuales, salvo el ID {manual_id}",
+                               template_ids=[template], exclude_item_ids=[manual_id])
+        self.assertEqual(result["events_removed"], [future_id])
+        self.assertEqual(self.sql("SELECT active FROM calendar_weekly_template WHERE id = %s", template)[0][0], False)
+        self.assertEqual({row[0] for row in self.sql("SELECT id FROM calendar_item WHERE id = ANY(%s)",
+                                                     [past_id, future_id, manual_id, recurring_id])},
+                         {past_id, manual_id, recurring_id})
+        cron = runpy.run_path(str(Path(__file__).resolve().parents[3] / "crons" / "cron_calendar.py"))
+        with self.db.cursor() as cur:
+            cron["_apply_template_for_day"](cur, future + timedelta(days=7))
+        self.db.commit()
+        self.assertFalse(self.sql("""SELECT id FROM calendar_item WHERE title = 'Breakfast'
+                                     AND start_time::date = %s""", future + timedelta(days=7)))
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"))
+        self.assertEqual(self.sql("SELECT active FROM calendar_weekly_template WHERE id = %s", template)[0][0], True)
+        self.assertTrue(self.sql("SELECT id FROM calendar_item WHERE id = %s", future_id))
+
+    def test_changed_event_aborts_stop(self):
+        import psycopg2
+
+        future = local_today() + timedelta(days=8)
+        template = self.sql("""INSERT INTO calendar_weekly_template
+            (day_of_week, start_hour, start_minute, duration_minutes, title, item_kind)
+            VALUES (%s, 6, 30, 30, 'Lunch', 'note') RETURNING id""", future.weekday())[0][0]
+        item = self.sql("""INSERT INTO calendar_item
+            (item_kind, title, duration_minutes, start_minute, start_time, end_time, featured)
+            VALUES ('note', 'Lunch', 30, 30, %s::date + time '06:30', %s::date + time '07:00', FALSE)
+            RETURNING id""", future, future)[0][0]
+        def concurrent_edit(*args):
+            conn = psycopg2.connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE calendar_item SET title = 'Edited' WHERE id = %s", (item,))
+                conn.commit()
+            finally:
+                conn.close()
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        with patch("agent.calendar_changes._verify", side_effect=concurrent_edit):
+            with self.assertRaises(ToolError):
+                brain_session.execute_tool(cur, "stop_weekly_templates", {"template_ids": [template]}, {"writes": 0})
+        self.db.rollback()
+        self.assertEqual(self.sql("SELECT active FROM calendar_weekly_template WHERE id = %s", template)[0][0], True)
+        self.assertEqual(self.sql("SELECT title FROM calendar_item WHERE id = %s", item)[0][0], "Edited")
+
+    def test_z_old_undos_do_not_pause_checked_actions_but_new_undos_do(self):
+        for _ in range(3):
+            self.sql("""INSERT INTO agent_action (kind, finding_kind, summary, source, status, undone_at)
+                        VALUES ('create_calendar_event', 'create_calendar_event', 'old', 'brain', 'undone', NOW())""")
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        self.assertNotIn("create_calendar_event", agent_actions.paused_kinds(cur))
+        self.db.commit()
+        for _ in range(3):
+            self.sql("""INSERT INTO agent_action (kind, finding_kind, summary, source, status, undone_at)
+                        VALUES ('create_calendar_event', 'create_calendar_event', 'checked',
+                                'brain_calendar', 'undone', NOW())""")
+        self.assertIn("create_calendar_event", agent_actions.paused_kinds(cur))
+        self.db.commit()
+
+
+@unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "set TEST_DATABASE_URL to run against Postgres")
 class AgentBrainTests(AgentDBTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._calendar_check = patch("agent.calendar_changes._verify", return_value={"reason": "test"})
+        cls._calendar_check.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._calendar_check.stop()
+        super().tearDownClass()
+
     def test_session(self):
         c = self.c
         cid = self.ok(c.post("/knowledge/concepts/new", json={"name": "Probabilidad"}))["id"]

@@ -226,7 +226,7 @@ def _conflict_summary(conflicts):
     }
 
 
-def t_create_calendar_event(cur, title, date, start, duration_minutes=60):
+def _apply_create_calendar_event(cur, title, date, start, duration_minutes=60):
     from routers import calendar, calendar_recurrence
     title = (title or "").strip()
     if not title or len(title) > 120:
@@ -268,8 +268,8 @@ def t_create_calendar_event(cur, title, date, start, duration_minutes=60):
     return {"ok": True, "item_id": item_id, "action_id": action_id, **_conflict_summary(conflicts)}
 
 
-def t_create_recurring_event(cur, title, start_date, start, duration_minutes, frequency, repeat_forever,
-                             interval=1, weekdays=None, end_date=None):
+def _apply_create_recurring_event(cur, title, start_date, start, duration_minutes, frequency, repeat_forever,
+                                  interval=1, weekdays=None, end_date=None):
     from routers import calendar, calendar_recurrence
 
     title = (title or "").strip()
@@ -347,7 +347,7 @@ def t_create_recurring_event(cur, title, start_date, start, duration_minutes, fr
             **_conflict_summary(conflicts)}
 
 
-def t_reschedule_calendar_event(cur, item_id, date, start):
+def _apply_reschedule_calendar_event(cur, item_id, date, start):
     from routers import calendar, calendar_recurrence
 
     if ctx.get("trigger") != "chat":
@@ -405,6 +405,37 @@ def t_reschedule_calendar_event(cur, item_id, date, start):
     return {"ok": True, "action_id": action_id, "item_id": item_id,
             "note": "Only this occurrence was moved; a recurring series was not changed.",
             **_conflict_summary(conflicts)}
+
+
+def t_create_calendar_event(cur, title, date, start, duration_minutes=60):
+    from agent.calendar_changes import execute_action
+    return execute_action(cur, "create_calendar_event",
+                          {"title": title, "date": date, "start": start, "duration_minutes": duration_minutes})
+
+
+def t_create_recurring_event(cur, title, start_date, start, duration_minutes, frequency, repeat_forever,
+                             interval=1, weekdays=None, end_date=None):
+    from agent.calendar_changes import execute_action
+    return execute_action(cur, "create_recurring_event",
+                          {"title": title, "start_date": start_date, "start": start,
+                           "duration_minutes": duration_minutes, "frequency": frequency,
+                           "repeat_forever": repeat_forever, "interval": interval,
+                           "weekdays": weekdays, "end_date": end_date})
+
+
+def t_reschedule_calendar_event(cur, item_id, date, start):
+    from agent.calendar_changes import execute_action
+    return execute_action(cur, "reschedule_calendar_event", {"item_id": item_id, "date": date, "start": start})
+
+
+def t_delete_calendar_event(cur, item_id):
+    from agent.calendar_changes import delete_event
+    return delete_event(cur, item_id)
+
+
+def t_stop_weekly_templates(cur, template_ids, exclude_item_ids=None):
+    from agent.calendar_changes import stop_templates
+    return stop_templates(cur, template_ids, exclude_item_ids)
 
 
 def t_remember(cur, text):

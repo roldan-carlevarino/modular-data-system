@@ -138,6 +138,11 @@ FRAME_FOOTER = """
   change either event; never imply that later dates were checked if they were not. Only reschedule an
   existing event after the owner explicitly asks you to move that event; say that moving one occurrence
   does not change the entire series.
+- Calendar changes require a clear request from the owner in chat and an independent intent check.
+  If a check fails or the scope is ambiguous, ask for clarification; never say a failed action succeeded.
+  Use calendar_templates to inspect old weekly templates. stop_weekly_templates disables them and removes
+  matching future events; matches may include manual events. Ask if the owner has not clearly requested
+  all matching events. Use the returned IDs to report exactly what changed.
 - Use remember for durable learnings (his preferences, multi-day plans) and forget stale ones.
 - Tool errors are final for that call: adapt instead of retrying the same thing.
 - You have at most {max_steps} tool calls this session; only the tools you were given are allowed.

@@ -168,7 +168,7 @@ def execute_tool(cur, name, args, budget):
         raise ToolError(f"{name} is disabled by the owner")
     if name in WRITE_TOOLS:
         today = fetch_one(cur, """SELECT COUNT(*) AS n FROM agent_action
-                             WHERE source = 'brain' AND created_at >= %s""", (local_day_start(),))["n"]
+                             WHERE source IN ('brain', 'brain_calendar') AND created_at >= %s""", (local_day_start(),))["n"]
         if today >= MAX_ACTIONS_PER_DAY:
             raise ToolError("daily action limit reached; call finish")
         if is_paused(cur, name):
@@ -183,6 +183,9 @@ def execute_tool(cur, name, args, budget):
     except TypeError as e:
         cur.execute("ROLLBACK TO SAVEPOINT tool")
         raise ToolError(f"bad arguments: {e}")
+    except ValueError as e:
+        cur.execute("ROLLBACK TO SAVEPOINT tool")
+        raise ToolError(str(e))
     except psycopg2.Error as e:
         cur.execute("ROLLBACK TO SAVEPOINT tool")
         raise ToolError(f"database error: {str(e).splitlines()[0]}")
@@ -281,9 +284,13 @@ def _run_session(force, trigger):
                     (LLM_MODEL, fp, trigger))
         session_id = cur.fetchone()["id"]
         events, inbox = _claim_inputs(cur, session_id)
+        history = fetch_all(cur, """SELECT role, text FROM agent_message WHERE id < %s
+                                    ORDER BY id DESC LIMIT 8""", (inbox[0]["id"],)) if inbox else []
         conn.commit()
         effective_trigger = "chat" if inbox else trigger
-        ctx.update(session_id=session_id, trigger=effective_trigger, replies=0)
+        ctx.update(session_id=session_id, trigger=effective_trigger, replies=0,
+                   owner_messages=[m["text"] for m in inbox], owner_message_ids=[m["id"] for m in inbox],
+                   calendar_context=list(reversed(history)))
         log.info("Session %s started (%s)", session_id, effective_trigger)
 
         messages = [

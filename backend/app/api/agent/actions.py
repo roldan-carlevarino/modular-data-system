@@ -27,6 +27,8 @@ def paused_kinds(cur):
             SELECT a.finding_kind AS k, f.data->>'requested_by' AS requested_by
             FROM agent_action a LEFT JOIN agent_finding f ON f.id = a.finding_id
             WHERE a.status = 'undone' AND a.undone_at > NOW() - INTERVAL '30 days'
+              AND NOT (a.source = 'brain' AND COALESCE(a.finding_kind, '') IN
+                       ('create_calendar_event', 'create_recurring_event', 'reschedule_calendar_event'))
             UNION ALL
             SELECT COALESCE(f.kind, p.tool), f.data->>'requested_by'
             FROM agent_proposal p LEFT JOIN agent_finding f ON f.id = p.finding_id

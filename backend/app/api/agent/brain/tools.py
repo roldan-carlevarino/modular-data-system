@@ -34,6 +34,8 @@ _CATALOGUE = {
                     {"kind": S, "limit": I}, []),
     "review_stats": ("read", r.t_review_stats, "Spaced-repetition state: due cards, retention, weakest concepts.", {}, []),
     "schedule": ("read", r.t_schedule, "Calendar events and today's tasks for the next days.", {"days": I}, []),
+    "calendar_templates": ("read", r.t_calendar_templates, "List weekly calendar templates, including inactive ones. "
+                           "Monday=0; these are distinct from recurring series.", {}, []),
     "focus_stats": ("read", r.t_focus_stats, "Pomodoro focus hours per project and how many Intel blocks document "
                     "each one.", {"days": I}, []),
     "projects": ("read", r.t_projects, "Active projects with recent focus hours and linked Intel concepts.", {}, []),
@@ -89,12 +91,12 @@ _CATALOGUE = {
                   "Use amount with the explicit quantity in ml, or goal when the owner says they reached the "
                   "daily goal; goal adds only the amount still missing. Never guess a quantity.",
                   {"mode": {"type": "string", "enum": ["amount", "goal"]}, "amount_ml": I}, ["mode"]),
-    "create_calendar_event": ("act", w.t_create_calendar_event, "Add a one-time event. Overlaps are allowed and "
+    "create_calendar_event": ("act", w.t_create_calendar_event, "Create a one-time event only if the owner requested it. Overlaps are allowed and "
                               "returned in conflicts; tell the owner about them and suggest adjustments. "
                               "conflict_count and conflicts_omitted indicate when not all are listed.",
                               {"title": S, "date": S, "start": S, "duration_minutes": I},
                               ["title", "date", "start"]),
-    "create_recurring_event": ("act", w.t_create_recurring_event, "Create a recurring calendar series. Use only "
+    "create_recurring_event": ("act", w.t_create_recurring_event, "Create a recurring calendar series only when the owner requested it. Use only "
                                "when the owner specifies the pattern; ask whether it ends if unclear. Set "
                                "repeat_forever=true for an indefinite series, otherwise give end_date. "
                                "Weekly weekdays use Monday=0 through Sunday=6. Overlaps are allowed; tell the owner "
@@ -108,6 +110,14 @@ _CATALOGUE = {
                                   "only after the owner explicitly requests that specific change in chat. "
                                   "Keep its duration; any overlaps are returned in conflicts.",
                                   {"item_id": I, "date": S, "start": S}, ["item_id", "date", "start"]),
+    "delete_calendar_event": ("act", w.t_delete_calendar_event, "Delete exactly one event or one occurrence when "
+                              "the owner requests it. This does not stop its series or weekly template.",
+                              {"item_id": I}, ["item_id"]),
+    "stop_weekly_templates": ("act", w.t_stop_weekly_templates, "Stop weekly templates and remove matching future "
+                              "events only if the owner requested this. Matches may include manually created events. "
+                              "Use exclude_item_ids to preserve specific matches. Past events and newer recurring "
+                              "series are not changed.",
+                              {"template_ids": IDS, "exclude_item_ids": IDS}, ["template_ids"]),
     # --- communicate / memory ---
     "reply": ("communicate", w.t_reply, "Send a message to the owner (dashboard chat). Answer his questions with "
               "it; outside a conversation use it sparingly.", {"text": S}, ["text"]),
@@ -146,6 +156,7 @@ UI_TEXT = {
     "list_issues": ("Note issues", "Unfinished or thin notes, broken links, duplicates, fading concepts."),
     "review_stats": ("Review stats", "Due cards, retention and your weakest concepts."),
     "schedule": ("Calendar & tasks", "Your upcoming events and today's tasks."),
+    "calendar_templates": ("Weekly templates", "Read recurring weekly calendar templates."),
     "focus_stats": ("Focus time", "Pomodoro hours per project."),
     "projects": ("Projects", "Active projects, focus time and linked concepts."),
     "library": ("Library", "Papers and books you are reading or have read."),
@@ -167,9 +178,11 @@ UI_TEXT = {
     "create_reminder": ("Reminders", "Show reminders on the dashboard and your watch."),
     "create_task": ("Tasks", "Add one-off tasks to your daily list."),
     "log_water": ("Water intake", "Record an explicitly reported amount or completion of today's water goal."),
-    "create_calendar_event": ("Calendar blocks", "Schedule events and report overlapping events."),
-    "create_recurring_event": ("Recurring calendar events", "Schedule repeating events, including indefinite series."),
-    "reschedule_calendar_event": ("Reschedule events", "Move an event after your explicit request."),
+    "create_calendar_event": ("Calendar blocks", "Create requested events after an independent intent check."),
+    "create_recurring_event": ("Recurring calendar events", "Create requested repeating events after an independent intent check."),
+    "reschedule_calendar_event": ("Reschedule events", "Move requested events after an independent intent check."),
+    "delete_calendar_event": ("Delete events", "Delete a requested event after an independent intent check."),
+    "stop_weekly_templates": ("Stop weekly templates", "Stop requested templates and remove matching future events."),
     "weekly_review": ("Weekly review", "A per-goal summary every week."),
     "remember": ("Remember", "Keep long-term notes about your preferences and plans."),
     "forget": ("Forget", "Remove memory entries that are out of date."),

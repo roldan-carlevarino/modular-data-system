@@ -40,6 +40,12 @@ def undo_action(cur, action_id):
             cur.execute("DELETE FROM knowledge_blocks WHERE id = %s", (undo["block_id"],))
     elif kind in ("profile_update", "goal_create", "goal_update"):
         goals.undo(cur, undo)
+    elif kind == "weekly_templates_stop":
+        from agent.calendar_changes import undo_stop
+        undo_stop(cur, undo)
+    elif kind == "calendar_delete":
+        from agent.calendar_changes import undo_delete
+        undo_delete(cur, undo)
     elif kind == "water_add":
         cur.execute("""SELECT 1 FROM water_log
                        WHERE id = %s AND date = %s AND event = 'agent' AND water_increment = %s""",

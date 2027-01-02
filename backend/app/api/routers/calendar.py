@@ -157,6 +157,7 @@ def _first_item_in_slot(cur, slot_id: int):
 
 def _apply_template_if_empty(cur, target_day: date):
     """Apply weekly template items for *target_day* when it has no items yet."""
+    calendar_recurrence.lock(cur)
     day_start = datetime.combine(target_day, time.min)
     day_end = day_start + timedelta(days=1)
 

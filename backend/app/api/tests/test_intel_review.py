@@ -224,6 +224,31 @@ class ReviewApiIntegrationTests(unittest.TestCase):
         conn.commit()
         conn.close()
 
+    def test_generation_preserves_agent_cards_and_avoids_same_block_duplicates(self):
+        import psycopg2
+        from psycopg2.extras import RealDictCursor
+
+        conn = psycopg2.connect()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("INSERT INTO knowledge_concepts (name) VALUES ('Agent cards') RETURNING id")
+        concept = cur.fetchone()["id"]
+        cur.execute("INSERT INTO knowledge_blocks (concept_id, content) VALUES (%s, 'note') RETURNING id", (concept,))
+        block = cur.fetchone()["id"]
+        cur.execute("""INSERT INTO knowledge_card (block_id, card_key, kind, source, status, prompt_md, answer_md)
+                       VALUES (%s, 'agent-1', 'qa', 'agent', 'active', 'Question?', 'Answer')""", (block,))
+        cur.execute("INSERT INTO knowledge_card_job (block_id, status) VALUES (%s, 'in_progress') RETURNING id", (block,))
+        job = cur.fetchone()["id"]
+        result = intel_review._store_result(cur, job, [
+            {"question": " question? ", "answer": "ANSWER"},
+            {"question": "Another?", "answer": "Another answer"},
+        ])
+        self.assertEqual((result["created"], result["retired"]), (1, 0))
+        cur.execute("SELECT source, status, prompt_md FROM knowledge_card WHERE block_id = %s ORDER BY source", (block,))
+        self.assertEqual([tuple(row.values()) for row in cur.fetchall()],
+                         [("agent", "active", "Question?"), ("llm", "active", "Another?")])
+        conn.rollback()
+        conn.close()
+
     @patch.dict(os.environ, {"OPENAI_API_KEY": ""})
     def test_full_review_flow(self):
         c = self.c

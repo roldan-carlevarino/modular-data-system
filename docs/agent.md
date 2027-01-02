@@ -45,6 +45,7 @@ loop — up to `AGENT_MAX_STEPS` (20) tool calls — until it calls `finish`:
 | `search_notes`, `read_concept`, `read_block`, `concept_tree` | `patch_block` — **proposes** an exact small edit (find/replace once, can't remove > 20 %) |
 | `list_issues` (detector findings) | `request_writing` — complete / rewrite (→ **proposal**) / create (direct), written by the Mac with the model's instructions |
 | `review_stats` (due, retention, weakest concepts) | `create_concept`; `move_concept` (→ **proposal**) |
+| `list_review_cards`, `read_review_card`, `get_review_settings` | create, edit, suspend, reactivate, regenerate or delete cards; update review settings |
 | `schedule` (calendar + tasks), `recurring_tasks`, `find_calendar_events`, `calendar_templates`, `calendar_series`, `focus_stats` (pomodoro per project), `projects` | `create_reminder` (max 5 open), `create_task`, `stop_recurring_tasks`, calendar actions |
 | `library` (search/status), `read_library_item` (summary, your notes, highlights) | `link_concept_project` (metadata only) |
 | `search_sources` (Knowledge Engine chunks, to ground what it writes) | `remember` / `forget` (its long-term memory, max 40 entries) |
@@ -56,6 +57,17 @@ Module reads degrade gracefully: if a module's tables don't exist in a deploymen
 There is no separate per-session write limit or daily brain-action limit. `AGENT_MAX_STEPS` still limits
 tool calls per session, and the daily AI spending limit remains in effect. The former
 `AGENT_MAX_WRITES_PER_SESSION` and `AGENT_MAX_ACTIONS_PER_DAY` environment variables are no longer used.
+
+### Review cards
+
+The agent can search cards with pagination, read their questions and answers, and inspect review settings and generation jobs.
+On an independently verified chat request it can create cards from an Intel block, edit AI or agent cards,
+suspend/reactivate cards, queue regeneration for a block, and change review settings. Card edits and settings
+changes are undoable if their state has not changed. Agent-created cards are treated as separately authored
+cards by the generator and are not retired by regeneration. Regeneration is asynchronous, can rewrite or
+retire existing AI cards, and cannot be undone. Permanent deletion of an AI or agent card also deletes its
+review history and cannot be undone; it requires an explicit request to delete both permanently. Suspend
+duplicates instead when permanent deletion was not requested. No agent tool grades cards.
 
 ### Water and calendar
 

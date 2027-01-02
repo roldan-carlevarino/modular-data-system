@@ -20,6 +20,8 @@ def undo_action(cur, action_id):
         raise Conflict("Action already undone")
     undo = a["undo"] or {}
     kind = undo.get("type")
+    if kind == "irreversible":
+        raise Conflict("This action cannot be undone")
     if kind == "block_edit":
         cur.execute("SELECT content FROM knowledge_blocks WHERE id = %s FOR UPDATE", (undo["block_id"],))
         row = cur.fetchone()
@@ -43,6 +45,12 @@ def undo_action(cur, action_id):
     elif kind == "weekly_templates_stop":
         from agent.calendar_changes import undo_stop
         undo_stop(cur, undo)
+    elif kind in ("review_card_create", "review_card_update"):
+        from agent.review_cards import undo_card
+        undo_card(cur, undo)
+    elif kind == "review_settings_update":
+        from agent.review_cards import undo_settings
+        undo_settings(cur, undo)
     elif kind == "weekly_templates_replace":
         from agent.calendar_changes import undo_stop
         from routers.tz import local_now

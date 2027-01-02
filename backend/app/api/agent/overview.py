@@ -70,13 +70,14 @@ def list_reminders(cur, status="open", limit=20):
 def list_actions(cur, limit=30, before_id=None, include_reminders=False):
     """Everything the agent changed, newest first (keyset pagination on id)."""
     rows = fetch_all(cur, f"""
-        SELECT id, kind, finding_kind, subject_type, subject_id, summary, source, model, status, created_at, undone_at
+        SELECT id, kind, finding_kind, subject_type, subject_id, summary, source, model, status, created_at, undone_at,
+               COALESCE(undo->>'type' = 'irreversible', FALSE) AS irreversible
         FROM agent_action
         WHERE (%s::int IS NULL OR id < %s) {'' if include_reminders else "AND kind <> 'reminder'"}
         ORDER BY id DESC LIMIT %s""", (before_id, before_id, max(1, min(limit, 100))))
     for r in rows:
         r["subject_title"], r["concept_id"] = subject_label(cur, r["subject_type"], r["subject_id"])
-        r["undoable"] = r["status"] == "applied"
+        r["undoable"] = r["status"] == "applied" and not r["irreversible"]
     return rows
 
 

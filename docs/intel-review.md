@@ -13,7 +13,7 @@ The review counts towards the Welfare Index (see below).
 
 ## Where cards come from: the AI manages them
 
-You don't create cards. For **every Intel block** the LLM writes and maintains a set of Q/A cards:
+For **every Intel block** the LLM writes and maintains a set of Q/A cards:
 
 - **New/edited blocks:** saving a block schedules a generation job `CARDS_AUTOGEN_DELAY_MIN`
   (default 10) minutes later; further edits push it back, so a writing session produces one job.
@@ -30,6 +30,10 @@ You don't create cards. For **every Intel block** the LLM writes and maintains a
   away (priority) with that question marked as failed, to be replaced by simpler cards.
 - **Existing blocks:** on startup every block without AI cards is queued (`backfill_jobs`).
 - Cards go live immediately (no approval). Press `S` during a review to suspend a bad one.
+- On request, the dashboard agent can also create a card from an Intel block or manage existing cards.
+  Agent-created cards are separate from AI-generated cards and are not retired by regeneration. The agent
+  suspends duplicates to preserve their history unless permanent deletion of the card and its history is
+  explicitly requested; permanent deletion and generation requests cannot be undone.
 
 Jobs run on the local knowledge worker (Ollama) and fall back to OpenAI when it is offline (below).
 Hand-written syntax is still honoured but no longer advertised in the UI:
@@ -72,8 +76,8 @@ opening the dashboard; it also re-queues blocks still missing AI cards once an h
 | GET/PUT | `/review/settings` | `desired_retention`, `new_per_day`, `max_reviews` |
 | POST | `/review/enroll`, `/review/unenroll` | Whole-block cards (API only) |
 | GET | `/cards?block_id&concept_id&project_id&status` | List cards |
-| PATCH | `/cards/{id}` | `{status: active\|suspended}`; LLM cards also `prompt_md`/`answer_md` |
-| DELETE | `/cards/{id}` | Delete an LLM card |
+| PATCH | `/cards/{id}` | `{status: active\|suspended}`; LLM and agent cards also `prompt_md`/`answer_md` |
+| DELETE | `/cards/{id}` | Delete an LLM or agent card and its review history |
 | POST | `/cards/generate` | Regenerate now for `{concept_id}` or `{block_ids}` (normally automatic) |
 | GET | `/cards/jobs` | Queue status (`pending`, `in_progress`, `scheduled`, `done`, `failed`), `worker_online`, `openai_fallback` |
 | POST | `/review/worker/claim`, `/review/worker/jobs/{id}/result\|fail\|release` | Used by the knowledge worker |

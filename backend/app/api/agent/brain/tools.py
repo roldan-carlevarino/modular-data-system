@@ -8,6 +8,7 @@ Categories drive limits and the settings UI:
 """
 from agent.brain import read_tools as r
 from agent.brain import write_tools as w
+from agent import review_cards as review
 
 S, I, N = {"type": "string"}, {"type": "integer"}, {"type": "number"}
 IDS = {"type": "array", "items": I}
@@ -33,6 +34,18 @@ _CATALOGUE = {
                     "concepts, broken links, weak explanations, fading concepts, duplicates, undocumented projects).",
                     {"kind": S, "limit": I}, []),
     "review_stats": ("read", r.t_review_stats, "Spaced-repetition state: due cards, retention, weakest concepts.", {}, []),
+    "list_review_cards": ("read", review.list_cards, "List cards with IDs, status, reps, lapses and question/answer "
+                          "previews. Filter by query, concept, block or status; paginate using next_after_id until "
+                          "null. Use read_review_card to read the full text.",
+                          {"query": S, "concept_id": I, "project_id": I, "block_id": I, "status": S,
+                           "after_id": I, "limit": I}, []),
+    "read_review_card": ("read", review.read_card, "Read one review card's complete question or answer. "
+                         "For long text follow next_offset until null.", {"card_id": I,
+                          "field": {"type": "string", "enum": ["question", "answer"]}, "offset": I},
+                         ["card_id", "field"]),
+    "get_review_settings": ("read", review.get_settings, "Read spaced-repetition settings.", {}, []),
+    "review_generation_jobs": ("read", review.generation_jobs, "Inspect recent card-generation jobs and worker "
+                               "status for a block; pending is not complete.", {"block_id": I}, ["block_id"]),
     "schedule": ("read", r.t_schedule, "Calendar events and today's tasks for the next days.", {"days": I}, []),
     "recurring_tasks": ("read", r.t_recurring_tasks, "List active recurring task schedules and their occurrence "
                         "templates. These are tasks, not calendar events. Search by a word in the actual task "
@@ -104,6 +117,22 @@ _CATALOGUE = {
                              "task IDs after the owner requests it. Use recurring_tasks first to identify them. "
                              "Existing occurrences, including today, and task history remain unchanged.",
                              {"task_ids": IDS}, ["task_ids"]),
+    "create_review_card": ("act", review.create_card, "Create a review card grounded in a specific Intel block "
+                           "when the owner requests it. It is not a review and does not invent a rating.",
+                           {"block_id": I, "question": S, "answer": S}, ["block_id", "question", "answer"]),
+    "update_review_card": ("act", review.update_card, "Edit an AI/agent card's question or answer, or "
+                           "suspend/reactivate a card. Inspect the card first. Suspend duplicates by default to "
+                           "preserve review history. Never invent grades. Other sources can only change status.",
+                           {"card_id": I, "question": S, "answer": S,
+                            "status": {"type": "string", "enum": ["active", "suspended"]}}, ["card_id"]),
+    "delete_review_card": ("act", review.delete_card, "Permanently delete an AI/agent card AND its review history. "
+                           "Irreversible. Only when the owner explicitly requests permanent deletion of the card "
+                           "and its history in chat. Otherwise suspend it.", {"card_id": I}, ["card_id"]),
+    "regenerate_review_cards": ("act", review.regenerate_cards, "Queue card regeneration for one requested block. "
+                                "It can rewrite or retire AI cards; it is asynchronous and cannot be undone. "
+                                "Report that it is queued, not completed.", {"block_id": I}, ["block_id"]),
+    "update_review_settings": ("act", review.review_settings, "Update only the explicitly requested review settings.",
+                               {"desired_retention": N, "new_per_day": I, "max_reviews": I}, []),
     "log_water": ("act", w.t_log_water, "Record today's water only when the owner reports drinking it. "
                   "Use amount with the explicit quantity in ml, or goal when the owner says they reached the "
                   "daily goal; goal adds only the amount still missing. Never guess a quantity.",
@@ -202,6 +231,10 @@ UI_TEXT = {
     "concept_tree": ("Concept tree", "How your Intel concepts are organised."),
     "list_issues": ("Note issues", "Unfinished or thin notes, broken links, duplicates, fading concepts."),
     "review_stats": ("Review stats", "Due cards, retention and your weakest concepts."),
+    "list_review_cards": ("Find review cards", "Search cards and inspect their review progress."),
+    "read_review_card": ("Read review cards", "Read a card's full question or answer."),
+    "get_review_settings": ("Review settings", "Read your spaced-repetition settings."),
+    "review_generation_jobs": ("Card generation status", "Inspect card-generation jobs and worker status."),
     "schedule": ("Calendar & tasks", "Your upcoming events and today's tasks."),
     "recurring_tasks": ("Recurring tasks", "Inspect active recurring task schedules and templates."),
     "find_calendar_events": ("Search calendar", "Find future events across the calendar without generating them."),
@@ -228,6 +261,11 @@ UI_TEXT = {
     "create_reminder": ("Reminders", "Show reminders on the dashboard and your watch."),
     "create_task": ("Tasks", "Add one-off tasks to your daily list."),
     "stop_recurring_tasks": ("Stop recurring tasks", "Disable requested recurring task schedules, preserving existing tasks."),
+    "create_review_card": ("Create review cards", "Create a requested card from an Intel note."),
+    "update_review_card": ("Edit review cards", "Edit, suspend or reactivate review cards."),
+    "delete_review_card": ("Delete review cards", "Permanently delete explicitly requested cards and review history."),
+    "regenerate_review_cards": ("Regenerate review cards", "Request card regeneration for an Intel note."),
+    "update_review_settings": ("Change review settings", "Change requested spaced-repetition settings."),
     "log_water": ("Water intake", "Record an explicitly reported amount or completion of today's water goal."),
     "create_calendar_event": ("Calendar blocks", "Create requested events after an independent intent check."),
     "create_recurring_event": ("Recurring calendar events", "Create requested repeating events after an independent intent check."),

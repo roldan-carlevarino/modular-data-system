@@ -815,8 +815,8 @@ def update_card(card_id: int, payload: dict = Body(...)):
                 fields.append("lapses = 0")
         for key in ("prompt_md", "answer_md"):
             if key in payload:
-                if row["source"] != "llm":
-                    raise HTTPException(400, "Only LLM cards can be edited here; edit the block instead")
+                if row["source"] not in ("llm", "agent"):
+                    raise HTTPException(400, "Only AI or agent cards can be edited here; edit the block instead")
                 text = str(payload[key] or "").strip()
                 if not text:
                     raise HTTPException(400, f"{key} cannot be empty")
@@ -840,13 +840,13 @@ def update_card(card_id: int, payload: dict = Body(...)):
 
 @router.delete("/cards/{card_id}")
 def delete_card(card_id: int):
-    """Reject an LLM suggestion (parsed/enrolled cards are suspended instead)."""
+    """Delete an AI or agent card (parsed/enrolled cards are suspended instead)."""
     conn = _conn()
     try:
         cur = conn.cursor()
-        cur.execute("DELETE FROM knowledge_card WHERE id = %s AND source = 'llm'", (card_id,))
+        cur.execute("DELETE FROM knowledge_card WHERE id = %s AND source IN ('llm', 'agent')", (card_id,))
         if cur.rowcount == 0:
-            raise HTTPException(404, "LLM card not found")
+            raise HTTPException(404, "AI or agent card not found")
         conn.commit()
         return {"ok": True}
     except HTTPException:
@@ -965,7 +965,7 @@ def _store_result(cur, job_id, raw_cards):
         WHERE b.id = %s FOR UPDATE OF c
     """, (block_id,))
     cur.execute("""
-        SELECT k.block_id, k.card_key, k.prompt_md, k.answer_md
+        SELECT k.block_id, k.card_key, k.source, k.prompt_md, k.answer_md
         FROM knowledge_card k JOIN knowledge_blocks b ON b.id = k.block_id
         JOIN knowledge_blocks current_block ON current_block.concept_id = b.concept_id
         WHERE current_block.id = %s AND (k.block_id = %s OR k.status = 'active')
@@ -973,7 +973,7 @@ def _store_result(cur, job_id, raw_cards):
     related = cur.fetchall()
     existing_keys = {c["card_key"] for c in related if c["block_id"] == block_id}
     other_content = {intel_cards.card_content_key(c["prompt_md"], c["answer_md"])
-                     for c in related if c["block_id"] != block_id}
+                     for c in related if c["block_id"] != block_id or c["source"] != "llm"}
     cards = [c for c in cards if c["key"] in existing_keys
              or intel_cards.card_content_key(c["question"], c["answer"]) not in other_content]
     created = kept = retired = 0

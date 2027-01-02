@@ -300,7 +300,7 @@
           a.subject_title ? ' · ' : null, subjectLink(a.subject_title, a.concept_id))),
       h('div.ag-row__actions', sourceChip(a.source),
         a.undoable ? button('', { icon: 'undo', variant: 'ghost', title: 'Undo', onClick: undo })
-          : chip('Undone', 'neutral')));
+          : chip(a.irreversible && a.status === 'applied' ? 'Cannot undo' : 'Undone', 'neutral')));
   }
 
   // ---------- proposals ----------

@@ -62,6 +62,176 @@ class RecurrenceRuleTests(unittest.TestCase):
 
 
 @unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "set TEST_DATABASE_URL to run against Postgres")
+class AgentReviewCardTests(AgentDBTestCase):
+    def setUp(self):
+        self.concept = self.sql("INSERT INTO knowledge_concepts (name) VALUES ('Review concept') RETURNING id")[0][0]
+        self.block = self.sql("""INSERT INTO knowledge_blocks (concept_id, name, content)
+                                 VALUES (%s, 'Note', 'Alpha is beta.') RETURNING id""", self.concept)[0][0]
+
+    def card(self, question="Question?", answer="Answer", source="llm"):
+        return self.sql("""INSERT INTO knowledge_card (block_id, card_key, kind, source, prompt_md, answer_md)
+                           VALUES (%s, %s, 'qa', %s, %s, %s) RETURNING id""",
+                        self.block, f"test-{question}", source, question, answer)[0][0]
+
+    def run_tool(self, name, message, **args):
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        try:
+            with patch.dict(ctx, {"trigger": "chat", "owner_messages": [message]}, clear=True), \
+                 patch("agent.review_cards._verify", return_value={"owner_quote": message}):
+                result = brain_session.execute_tool(cur, name, args, {"writes": 0})
+            self.db.commit()
+            return result
+        except Exception:
+            self.db.rollback()
+            raise
+
+    def test_listing_pagination_and_long_card_text(self):
+        from agent import review_cards
+        from agent.db import jsonable
+
+        for i in range(22):
+            self.card(question=f"Question {i}", answer="A" * 100)
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        found, after = [], 0
+        while True:
+            result = review_cards.list_cards(cur, concept_id=self.concept, after_id=after, limit=20)
+            self.assertLess(len(json.dumps(result, default=jsonable, ensure_ascii=False)), 6000)
+            found.extend(card["id"] for card in result["cards"])
+            if result["next_after_id"] is None:
+                break
+            after = result["next_after_id"]
+        self.assertEqual(len(found), 22)
+        self.assertEqual(len(set(found)), 22)
+        card = self.card(question="Long", answer="\\" * 4000)
+        pieces, offset = [], 0
+        while True:
+            part = review_cards.read_card(cur, card, "answer", offset=offset)
+            self.assertLess(len(json.dumps(part, ensure_ascii=False)), 6000)
+            pieces.append(part["text"])
+            if part["next_offset"] is None:
+                break
+            offset = part["next_offset"]
+        self.assertEqual("".join(pieces), "\\" * 4000)
+
+    def test_create_and_suspend_preserve_history_and_undo_safely(self):
+        result = self.run_tool("create_review_card", "Crea esta tarjeta", block_id=self.block,
+                               question="What is alpha?", answer="Beta")
+        card = result["card_id"]
+        self.assertEqual(self.sql("SELECT source, status FROM knowledge_card WHERE id = %s", card),
+                         [("agent", "active")])
+        with self.assertRaisesRegex(ToolError, "identical"):
+            self.run_tool("create_review_card", "Crea esta tarjeta", block_id=self.block,
+                          question="What is alpha?", answer="Beta")
+        self.sql("INSERT INTO knowledge_review_log (card_id, rating) VALUES (%s, 3)", card)
+        suspended = self.run_tool("update_review_card", "Suspende el duplicado", card_id=card, status="suspended")
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM knowledge_review_log WHERE card_id = %s", card), [(1,)])
+        self.ok(self.c.post(f"/agent/actions/{suspended['action_id']}/undo"))
+        self.assertEqual(self.sql("SELECT status FROM knowledge_card WHERE id = %s", card), [("active",)])
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"), code=409)
+        self.assertTrue(self.sql("SELECT id FROM knowledge_card WHERE id = %s", card))
+
+    def test_update_undo_refuses_later_review_or_edits(self):
+        card = self.card()
+        result = self.run_tool("update_review_card", "Mejora la respuesta", card_id=card, answer="Better")
+        self.sql("UPDATE knowledge_card SET reps = 1, updated_at = NOW() WHERE id = %s", card)
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"), code=409)
+        self.assertEqual(self.sql("SELECT answer_md, reps FROM knowledge_card WHERE id = %s", card), [("Better", 1)])
+        other = self.card("Other question")
+        result = self.run_tool("update_review_card", "Mejora la respuesta", card_id=other, answer="Better")
+        self.sql("INSERT INTO knowledge_review_log (card_id, rating) VALUES (%s, 3)", other)
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"), code=409)
+        self.assertEqual(self.sql("SELECT answer_md FROM knowledge_card WHERE id = %s", other), [("Better",)])
+
+    def test_permanent_delete_requires_explicit_history_consent_and_cannot_undo(self):
+        card = self.card()
+        self.sql("INSERT INTO knowledge_review_log (card_id, rating) VALUES (%s, 3)", card)
+        with self.assertRaisesRegex(ToolError, "explicit"):
+            self.run_tool("delete_review_card", "Elimina definitivamente esa tarjeta", card_id=card)
+        for message in ("No elimines definitivamente la tarjeta ni su historial",
+                        "Do not permanently delete the card and its history"):
+            with self.assertRaisesRegex(ToolError, "explicit"):
+                self.run_tool("delete_review_card", message, card_id=card)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM knowledge_review_log WHERE card_id = %s", card), [(1,)])
+        result = self.run_tool("delete_review_card", "Elimina definitivamente esa tarjeta y su historial", card_id=card)
+        self.assertEqual(result["reviews_deleted"], 1)
+        self.assertFalse(self.sql("SELECT id FROM knowledge_card WHERE id = %s", card))
+        self.assertFalse(self.sql("SELECT id FROM knowledge_review_log WHERE card_id = %s", card))
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"), code=409)
+        actions = self.ok(self.c.get("/agent/actions"))
+        row = next(a for a in actions if a["id"] == result["action_id"])
+        self.assertFalse(row["undoable"])
+        self.assertTrue(row["irreversible"])
+
+    def test_delete_confirmation_requires_explicit_preceding_question(self):
+        from agent import review_cards
+        card = self.card()
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        context = {"trigger": "chat", "owner_messages": ["sí"],
+                   "calendar_context": [{"role": "agent", "text": "¿Elimino definitivamente la tarjeta y su historial?"}]}
+        with patch.dict(ctx, context, clear=True), patch("agent.review_cards._verify", return_value={}) as verify:
+            review_cards.delete_card(cur, card)
+            verify.assert_called_once()
+        self.db.rollback()
+        context["calendar_context"][0]["text"] = "¿Elimino la tarjeta?"
+        with patch.dict(ctx, context, clear=True), patch("agent.review_cards._verify"):
+            with self.assertRaisesRegex(ToolError, "explicit"):
+                review_cards.delete_card(cur, card)
+        self.db.rollback()
+        self.assertTrue(self.sql("SELECT id FROM knowledge_card WHERE id = %s", card))
+
+    def test_settings_validation_and_undo(self):
+        before = self.ok(self.c.get("/knowledge/review/settings"))
+        result = self.run_tool("update_review_settings", "Pon 20 tarjetas nuevas al día", new_per_day=20)
+        self.assertEqual(result["settings"]["new_per_day"], 20)
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"))
+        self.assertEqual(self.ok(self.c.get("/knowledge/review/settings")), before)
+        with self.assertRaises(ToolError):
+            self.run_tool("update_review_settings", "Pon 2000 tarjetas nuevas", new_per_day=2000)
+
+    def test_regeneration_is_queued_not_claimed_complete(self):
+        result = self.run_tool("regenerate_review_cards", "Regenera este bloque", block_id=self.block)
+        self.assertIn("queued", result["note"])
+        self.assertEqual(self.sql("SELECT status FROM knowledge_card_job WHERE block_id = %s", self.block), [("pending",)])
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"), code=409)
+        jobs = self.run_tool("review_generation_jobs", "Consulta el estado", block_id=self.block)
+        self.assertEqual(jobs["jobs"][0]["status"], "pending")
+        self.assertIn("worker_online", jobs)
+
+    def test_card_change_during_verification_is_rejected(self):
+        from agent import review_cards
+        card = self.card()
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+
+        def concurrent_edit(*args):
+            self.sql("UPDATE knowledge_card SET answer_md = 'External edit' WHERE id = %s", card)
+            return {"owner_quote": "Cambia la respuesta"}
+
+        with patch.dict(ctx, {"trigger": "chat", "owner_messages": ["Cambia la respuesta"]}, clear=True), \
+             patch("agent.review_cards._verify", side_effect=concurrent_edit):
+            with self.assertRaisesRegex(ToolError, "changed"):
+                review_cards.update_card(cur, card, answer="New answer")
+        self.db.rollback()
+        self.assertEqual(self.sql("SELECT answer_md FROM knowledge_card WHERE id = %s", card), [("External edit",)])
+
+    def test_real_verifier_refuses_without_current_chat_or_when_not_allowed(self):
+        from agent import review_cards
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        card = self.card()
+        with patch.dict(ctx, {"trigger": "hourly"}, clear=True):
+            with self.assertRaises(ToolError):
+                review_cards.update_card(cur, card, status="suspended")
+        decision = {"tool_calls": [{"name": "calendar_intent_decision", "arguments": json.dumps(
+            {"allowed": False, "operation": "update_review_card", "owner_quote": "suspende",
+             "reason": "not the requested card"})}]}
+        with patch.dict(ctx, {"trigger": "chat", "owner_messages": ["suspende"]}, clear=True), \
+             patch.object(brain_llm, "complete", return_value=decision):
+            with self.assertRaises(ToolError):
+                review_cards.update_card(cur, card, status="suspended")
+        self.db.rollback()
+        self.assertEqual(self.sql("SELECT status FROM knowledge_card WHERE id = %s", card), [("active",)])
+
+
+@unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "set TEST_DATABASE_URL to run against Postgres")
 class AgentSessionWriteTests(AgentDBTestCase):
     def test_eight_writes_are_committed_in_one_session(self):
         settings = self.ok(self.c.get("/agent/settings"))

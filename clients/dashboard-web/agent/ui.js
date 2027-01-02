@@ -357,10 +357,21 @@
   }
 
   /** Jump to a concept in Intel. */
-  function openConcept(conceptId) {
+  async function openConcept(conceptId) {
     if (!conceptId) return;
     openTab('tab4');
-    const item = document.querySelector(`.concept-item[data-concept-id="${CSS.escape(String(conceptId))}"]`);
+    const findItem = () => document.querySelector(`.concept-item[data-concept-id="${CSS.escape(String(conceptId))}"]`);
+    let item = findItem();
+    if (!item && typeof knowledgeState !== 'undefined' && knowledgeState.project_id
+        && typeof loadConcepts === 'function') {
+      knowledgeState.project_id = null;
+      const projectSelect = document.getElementById('projectSelect');
+      if (projectSelect) projectSelect.value = '';
+      localStorage.removeItem('intel.selectedProjectId');
+      if (typeof syncProjectExcelBtn === 'function') syncProjectExcelBtn([]);
+      await loadConcepts();
+      item = findItem();
+    }
     const name = item && item.querySelector(':scope > .concept-name');
     if (name && !item.classList.contains('active')) name.click();
     else if (!name && typeof knowledgeState !== 'undefined' && typeof fetchKnowledge === 'function') {

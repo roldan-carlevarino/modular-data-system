@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Knowledge Map regression tests</title></head>
+<body>
+  <h1>Knowledge Map regression tests</h1>
+  <pre id="result">Running…</pre>
+  <iframe id="fixture" style="width: 1200px; height: 900px; border: 0"></iframe>
+  <script>
+    (async () => {
+      const output = document.getElementById("result");
+      const passed = [];
+      const assert = (condition, message) => {
+        if (!condition) throw new Error(message);
+        passed.push(message);
+      };
+      const waitFor = async (condition, message) => {
+        for (let i = 0; i < 250; i++) {
+          if (condition()) return;
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        throw new Error(`Timed out: ${message}`);
+      };
+      try {
+        const [html, themes, core, css, utils, script, agentUI] = await Promise.all(
+          ["../index.html", "../core/styles/themes.css", "../core/styles/core.css", "../map/map.css",
+            "../core/utils.js", "../map/map.js", "../agent/ui.js"].map(async url => {
+            const response = await fetch(url, { cache: "no-store" });
+            if (!response.ok) throw new Error(`Could not load ${url}`);
+            return response.text();
+          })
+        );
+        const win = document.getElementById("fixture").contentWindow;
+        const doc = win.document;
+        const source = new DOMParser().parseFromString(html, "text/html");
+        doc.head.innerHTML = `<style>${themes}\n${core}\n${css}</style>`;
+        doc.body.innerHTML = '<input type="radio" id="tab14" checked>';
+        doc.body.append(source.querySelector(".map-section"));
+        win.eval(utils);
+        const graph = {
+          nodes: [
+            { id: "project:1", type: "project", label: "Research" },
+            { id: "concept:1", type: "concept", label: "Statistics" },
+            { id: "concept:2", type: "concept", label: "Probability" },
+            { id: "block:1", type: "block", label: "Bayes theorem", concept_id: 2 },
+            { id: "item:1", type: "item", label: "A book" },
+          ],
+          edges: [
+            { source: "project:1", target: "concept:1", kind: "has_concept" },
+            { source: "concept:1", target: "concept:2", kind: "subconcept" },
+            { source: "concept:2", target: "block:1", kind: "in_concept" },
+          ],
+          warnings: ["Attachments unavailable"],
+        };
+        let fail = false, openedConcept = null;
+        win.api = { get: async () => { if (fail) throw new Error("offline"); return graph; } };
+        win.AgentUI = { openConcept: id => { openedConcept = id; } };
+        win.eval(script);
+        await waitFor(() => doc.getElementById("mapStatus").textContent.includes("3 of 5"), "initial graph");
+        assert(doc.getElementById("mapWarnings").textContent.includes("Attachments unavailable"), "partial data is reported");
+        assert(!doc.querySelector('[data-map-type="block"]').checked, "overview starts with notes hidden");
+        doc.querySelector('#mapResults [data-node-id="concept:2"]').click();
+        doc.querySelector('[data-map-action="focus"]').click();
+        assert(doc.querySelector('[data-map-type="block"]').checked, "focus reveals types with direct connections");
+        doc.getElementById("mapClearFocus").click();
+        doc.querySelector('[data-map-type="block"]').click();
+        const search = doc.getElementById("mapSearch");
+        search.value = "bayes";
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+        const result = doc.querySelector('#mapResults [data-node-id="block:1"]');
+        assert(result && result.textContent.includes("hidden"), "search finds nodes outside visible types");
+        result.click();
+        assert(doc.querySelector('[data-map-type="block"]').checked, "selection reveals a hidden type");
+        assert(doc.getElementById("mapInfo").textContent.includes("Bayes theorem"), "selection opens the inspector");
+        doc.querySelector('[data-map-action="intel"]').click();
+        assert(openedConcept === 2, "a note opens its actual concept");
+        doc.querySelector('[data-map-action="focus"]').click();
+        assert(doc.getElementById("mapStatus").textContent.includes("2 of 5"), "focus limits the graph to direct connections");
+        assert(!doc.getElementById("mapClearFocus").hidden, "focus has an exit");
+        doc.querySelector('#mapInfo [data-node-id="concept:2"]').click();
+        assert(doc.getElementById("mapInfo").textContent.includes("Probability"), "connections are navigable");
+        doc.getElementById("mapClearFocus").click();
+        assert(doc.getElementById("mapStatus").textContent.includes("4 of 5"), "leaving focus restores filters");
+        doc.getElementById("mapShowAll").click();
+        assert(doc.getElementById("mapStatus").textContent.includes("5 of 5"), "show all includes isolated nodes");
+        const layout = doc.getElementById("mapLayoutSelect");
+        layout.value = "grid";
+        layout.dispatchEvent(new Event("change", { bubbles: true }));
+        assert(layout.value === "grid", "alternative layouts remain available");
+        fail = true;
+        doc.getElementById("mapReloadBtn").click();
+        await waitFor(() => doc.getElementById("mapStatus").textContent.includes("offline"), "visible load failure");
+        assert(doc.getElementById("mapStatus").classList.contains("is-error"), "load errors are visible");
+        fail = false;
+        doc.getElementById("mapReloadBtn").click();
+        await waitFor(() => doc.getElementById("mapStatus").textContent.includes("5 of 5"), "recovery");
+        for (let i = 0; i < 75; i++) {
+          graph.nodes.push({ id: `block:${i + 2}`, type: "block", label: `Common note ${i + 1}` });
+          graph.edges.push({ source: "project:1", target: `block:${i + 2}`, kind: "has_block" });
+        }
+        graph.nodes.push({ id: "concept:3", type: "concept", label: "Unsafe <img src=x>" });
+        doc.getElementById("mapReloadBtn").click();
+        await waitFor(() => doc.getElementById("mapStatus").textContent.includes("81 of 81"), "larger graph");
+        search.value = "common note";
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+        assert(doc.querySelectorAll("#mapResults [data-node-id]").length === 40, "search results are initially bounded");
+        doc.querySelector('[data-map-action="more-results"]').click();
+        assert(doc.querySelectorAll("#mapResults [data-node-id]").length === 75, "all search results can be reached");
+        search.value = "Research";
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+        doc.querySelector('#mapResults [data-node-id="project:1"]').click();
+        assert(doc.querySelectorAll("#mapInfo [data-node-id]").length === 60, "large connection lists are initially bounded");
+        doc.querySelector('[data-map-action="more-connections"]').click();
+        assert(doc.querySelectorAll("#mapInfo [data-node-id]").length === 76, "all connections can be reached");
+        search.value = "unsafe";
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+        assert(!doc.querySelector("#mapResults img"), "node labels are rendered as text");
+        doc.body.insertAdjacentHTML("beforeend", '<input id="tab4" type="radio"><select id="projectSelect"><option value=""></option><option value="7" selected>Project</option></select><div id="testConcepts"></div>');
+        Object.defineProperty(win, "localStorage", { configurable: true, value: { removeItem: () => {} } });
+        win.knowledgeState = { project_id: 7 };
+        let selected = false;
+        win.loadConcepts = async () => {
+          doc.getElementById("testConcepts").innerHTML = '<div class="concept-item" data-concept-id="2"><button class="concept-name">Probability</button></div>';
+          doc.querySelector(".concept-name").addEventListener("click", () => { selected = true; });
+        };
+        win.syncProjectExcelBtn = () => {};
+        win.eval(agentUI);
+        await win.AgentUI.openConcept(2);
+        assert(selected && win.knowledgeState.project_id === null && doc.getElementById("projectSelect").value === "",
+          "opening a concept clears a project filter that hides it");
+        output.textContent = `PASS (${passed.length})\n${passed.join("\n")}`;
+      } catch (error) {
+        output.textContent = `FAIL\n${error.stack || error}`;
+        console.error(error);
+      }
+    })();
+  </script>
+</body>
+</html>

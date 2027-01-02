@@ -63,6 +63,14 @@ modular-data-system/
 | **Notes** | Profile-scoped sticky notes (see `docs/notes-api.md`) |
 | **Agent** | Always-on LLM agent that reasons over the whole dashboard (Intel, reviews, calendar, tasks, focus, projects, Library, sources, math, careers, health, news) and acts on its own (reminders, tasks, calendar, new notes) with undo; changes to your existing notes are only proposed for you to accept. Its own **Agent** tab (overview, inbox with diffs, chat, activity with costs, settings), plus Home, the T-Watch and voice (see `docs/agent.md`) |
 
+**Knowledge Map** is a read-only explorer of stored workspace connections. It starts with projects,
+collections and concepts visible; enable notes, Library items or attachments in the filters, or search
+for any node regardless of its visibility. Select a node to inspect its connections, focus on its direct
+neighborhood (which enables connected node types), or open a concept in Intel or an item in Library.
+The map includes concept and collection hierarchies and note dependencies; it does not infer relationships.
+A warning indicates missing optional data, and Refresh retries loading. Choose a layout or use Fit map
+to reset the view.
+
 ### Scheduled Jobs (Crons)
 
 Run through `backend/crons/dispatcher.py`:

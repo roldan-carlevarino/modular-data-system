@@ -166,7 +166,7 @@ def tools_for(cur):
 def settings_view(cur):
     """Guidelines, tool toggles (with categories), history and limits for the settings screen."""
     from agent.brain.tools import CATEGORY, TOOLS, UI_TEXT
-    from agent.config import DAILY_BUDGET_USD, LLM_MODEL, MAX_ACTIONS_PER_DAY, SESSION_EVERY, brain_enabled
+    from agent.config import DAILY_BUDGET_USD, LLM_MODEL, SESSION_EVERY, brain_enabled
     st = get_settings(cur)
     descriptions = {t["function"]["name"]: t["function"]["description"] for t in TOOLS}
     return {
@@ -182,6 +182,6 @@ def settings_view(cur):
         "updated_at": st["updated_at"],
         "mode": "brain" if brain_enabled() else "rules",
         "limits": {"model": LLM_MODEL, "max_steps": MAX_STEPS, "max_writes_per_session": None,
-                   "max_actions_per_day": MAX_ACTIONS_PER_DAY, "daily_budget_usd": DAILY_BUDGET_USD,
+                   "max_actions_per_day": None, "daily_budget_usd": DAILY_BUDGET_USD,
                    "session_minutes": int(SESSION_EVERY.total_seconds() // 60)},
     }

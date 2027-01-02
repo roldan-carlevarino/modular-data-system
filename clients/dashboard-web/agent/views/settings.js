@@ -167,7 +167,7 @@
       ['Scheduled session', `every ${l.session_minutes} min (plus on your activity and chat)`],
       ['Per session', l.max_writes_per_session == null ? `${l.max_steps} tool calls` :
         `${l.max_steps} tool calls · ${l.max_writes_per_session} actions`],
-      ['Per day', `${l.max_actions_per_day} actions`],
+      ['Per day', l.max_actions_per_day == null ? 'No action limit' : `${l.max_actions_per_day} actions`],
     ];
     return section('agentLimits', 'Limits', 'Configured on the server (environment variables).',
       h('dl.ag-kv', rows.map(([k, v]) => [h('dt', k), h('dd', v)])));

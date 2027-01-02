@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import psycopg2
 
 import intel_cards
-from agent.actions import local_day_start, paused_kinds
+from agent.actions import paused_kinds
 from agent.brain import llm
 from agent.brain.prompt import get_settings, system_prompt, tools_for
 from agent.brain.tooling import ToolError, ctx, is_paused
@@ -18,7 +18,6 @@ from agent.config import (
     FORCE_SESSION_EVERY,
     LLM_MODEL,
     LOCK_BRAIN_SESSION,
-    MAX_ACTIONS_PER_DAY,
     MAX_STEPS,
     MIN_REACTIVE_GAP,
     REACTION_DELAY,
@@ -167,10 +166,6 @@ def execute_tool(cur, name, args, budget):
     if name in get_settings(cur)["disabled_tools"]:
         raise ToolError(f"{name} is disabled by the owner")
     if name in WRITE_TOOLS:
-        today = fetch_one(cur, """SELECT COUNT(*) AS n FROM agent_action
-                             WHERE source IN ('brain', 'brain_calendar') AND created_at >= %s""", (local_day_start(),))["n"]
-        if today >= MAX_ACTIONS_PER_DAY:
-            raise ToolError("daily action limit reached; call finish")
         if is_paused(cur, name):
             raise ToolError(f"{name} is paused: the owner undid it several times recently")
     cur.execute("SAVEPOINT tool")

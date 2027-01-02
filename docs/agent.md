@@ -37,7 +37,7 @@ blocks you edited recently, its own actions in the last 24 h, **what you undid o
 reminders, writing queue, whether the Mac is online, paused actions, its memory) and then runs a tool
 loop — up to `AGENT_MAX_STEPS` (20) tool calls — until it calls `finish`:
 
-| Read | Write (`AGENT_MAX_ACTIONS_PER_DAY` = 30 recorded brain actions per day) |
+| Read | Write |
 |---|---|
 | `search_notes`, `read_concept`, `read_block`, `concept_tree` | `patch_block` — **proposes** an exact small edit (find/replace once, can't remove > 20 %) |
 | `list_issues` (detector findings) | `request_writing` — complete / rewrite (→ **proposal**) / create (direct), written by the Mac with the model's instructions |
@@ -50,9 +50,9 @@ loop — up to `AGENT_MAX_STEPS` (20) tool calls — until it calls `finish`:
 
 Module reads degrade gracefully: if a module's tables don't exist in a deployment, the tool returns
 `unavailable` instead of failing the session.
-There is no separate per-session write limit. `AGENT_MAX_STEPS` still limits tool calls per session;
-the daily action and AI spending limits remain in effect. The former `AGENT_MAX_WRITES_PER_SESSION`
-environment variable is no longer used.
+There is no separate per-session write limit or daily brain-action limit. `AGENT_MAX_STEPS` still limits
+tool calls per session, and the daily AI spending limit remains in effect. The former
+`AGENT_MAX_WRITES_PER_SESSION` and `AGENT_MAX_ACTIONS_PER_DAY` environment variables are no longer used.
 
 ### Water and calendar
 
@@ -76,7 +76,7 @@ environment variable is no longer used.
   recurrence series active; the deleted occurrence does not reappear, and undo restores its link if unchanged.
 - Historical undo pauses from the old unverified calendar tools no longer prevent checked calendar
   actions. Repeated undo of checked actions can still pause the corresponding tool; explicitly disabled
-  tools remain disabled. Checked actions count toward the daily action limit.
+  tools remain disabled. Checked actions remain recorded in the audit trail.
 - Recurring events support daily, weekly (one or more weekdays), monthly and yearly frequencies,
   intervals and an end date or no end date. Monthly/yearly dates that do not exist in a month/year
   (such as February 31 or February 29 in a non-leap year) are skipped. Occurrences are generated

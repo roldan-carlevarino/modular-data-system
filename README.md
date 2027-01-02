@@ -177,7 +177,7 @@ python -m unittest discover tests
 | `CARDS_AUTOGEN_DELAY_MIN` | Minutes after the last edit of an Intel block before its AI cards are regenerated (default 10) |
 | `AGENT_ENABLED` / `AGENT_DETECT_HOURS` / `AGENT_MAX_EDITS_PER_DAY` | Knowledge agent on/off (default 1), cycle period (default 6 h), max LLM edits per day (default 10) |
 | `AGENT_BRAIN` / `AGENT_LLM_MODEL` / `AGENT_SESSION_MINUTES` | LLM-driven agent on/off (default 1, needs `OPENAI_API_KEY`), model (default `gpt-4.1-mini`), session period (default 60) |
-| `AGENT_MAX_STEPS` / `AGENT_MAX_WRITES_PER_SESSION` / `AGENT_MAX_ACTIONS_PER_DAY` | Brain limits (defaults 20 / 6 / 30) |
+| `AGENT_MAX_STEPS` | Maximum tool calls per agent session (default 20); there is no daily brain-action limit |
 | `AGENT_REACTION_DELAY_MIN` / `AGENT_MIN_REACTIVE_GAP_MIN` | Idle minutes before the agent reacts to your activity (default 2) / minimum minutes between reactive sessions (default 5) |
 | `AGENT_WEEKLY_REVIEW_DAY` / `AGENT_WEEKLY_REVIEW_HOUR` | When the agent writes the weekly per-goal review (default 6 = Sunday, from 19:00 local time) |
 | `AGENT_DAILY_BUDGET_USD` / `AGENT_LLM_TIMEOUT_SEC` / `AGENT_LLM_MAX_RETRIES` / `AGENT_SESSION_TIMEOUT_MIN` | Daily OpenAI budget for the agent (default 5 USD; it pauses until midnight when reached), LLM timeout (60 s), retries (3), max session length (8 min) |

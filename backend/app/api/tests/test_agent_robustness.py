@@ -25,15 +25,16 @@ class AgentWriteLimitTests(unittest.TestCase):
         self.assertEqual(handler.call_count, 8)
         self.assertEqual(budget["writes"], 8)
 
-    def test_daily_action_limit_still_applies(self):
+    def test_writes_continue_after_previous_daily_limit(self):
         cur = MagicMock()
         handler = MagicMock(return_value={"ok": True})
         with patch.object(brain_session, "get_settings", return_value={"disabled_tools": []}), \
-             patch.object(brain_session, "fetch_one", return_value={"n": brain_session.MAX_ACTIONS_PER_DAY}), \
+             patch.object(brain_session, "fetch_one", return_value={"n": 30}), \
+             patch.object(brain_session, "is_paused", return_value=False), \
              patch.dict(brain_session.HANDLERS, {"create_task": handler}):
-            with self.assertRaisesRegex(brain_session.ToolError, "daily action limit"):
+            for _ in range(35):
                 brain_session.execute_tool(cur, "create_task", {"title": "Task"}, {"writes": 0})
-        handler.assert_not_called()
+        self.assertEqual(handler.call_count, 35)
 
 
 def _openai_response(content="ok", prompt_tokens=1000, cached=200, completion_tokens=100):

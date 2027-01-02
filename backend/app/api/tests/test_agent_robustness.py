@@ -66,7 +66,7 @@ class LLMClientTests(unittest.TestCase):
              patch.object(brain_llm, "LLM_MODEL", "gpt-5.4-mini"):
             reply = brain_llm.chat([{"role": "user", "content": "hi"}], tools)
         args = client.responses.create.call_args.kwargs
-        self.assertEqual(args["reasoning"], {"effort": "low"})
+        self.assertEqual(args["reasoning"], {"effort": "high"})
         self.assertFalse(args["store"])
         self.assertIn("reasoning.encrypted_content", args["include"])
         self.assertEqual(args["tools"][0]["name"], "recurring_tasks")

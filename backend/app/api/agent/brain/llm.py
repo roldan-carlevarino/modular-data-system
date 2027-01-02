@@ -66,7 +66,7 @@ def chat(messages, tools):
                 response_tools = [{"type": "function", **tool["function"], "strict": False} for tool in tools]
                 resp = _get_client().responses.create(
                     model=LLM_MODEL, input=messages, tools=response_tools, tool_choice="auto",
-                    reasoning={"effort": "low"}, store=False, include=["reasoning.encrypted_content"])
+                    reasoning={"effort": "high"}, store=False, include=["reasoning.encrypted_content"])
             else:
                 resp = _get_client().chat.completions.create(
                     model=LLM_MODEL, messages=messages, tools=tools, tool_choice="auto", temperature=0.2)

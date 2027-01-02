@@ -51,12 +51,19 @@ class AgentDBTestCase(unittest.TestCase):
                        agent_session_step, agent_session, agent_memory, agent_task,
                        agent_reminder, agent_action, agent_finding, knowledge_block_revision, knowledge_card_gen,
                        knowledge_worker_heartbeat, pomodoro_focus_log, task_occurrences, task,
+                       task_schedule, task_occurrences_template, task_log, crons_log,
                        calendar_item, calendar_slot CASCADE""")
         cur.execute(BASE_SCHEMA)
         cur.execute("""
             CREATE TABLE task (id SERIAL PRIMARY KEY, name TEXT NOT NULL, intraday_spill INT DEFAULT 0);
             CREATE TABLE task_occurrences (id SERIAL PRIMARY KEY, task_id INT, date DATE, position INT,
                 completed BOOLEAN, occurrence TEXT, intraday_spill INT, UNIQUE (task_id, date, occurrence));
+            CREATE TABLE task_schedule (id SERIAL PRIMARY KEY, task_id INT, interval_days INT,
+                start_date DATE, active BOOLEAN DEFAULT TRUE);
+            CREATE TABLE task_occurrences_template (id SERIAL PRIMARY KEY, task_id INT, occurrence TEXT, position INT);
+            CREATE TABLE task_log (task_id INT, date DATE, weekday INT, position INT, completed BOOLEAN,
+                UNIQUE (task_id, date));
+            CREATE TABLE crons_log (cron_name TEXT, status TEXT, message TEXT, error TEXT, timestamp TIMESTAMP);
             CREATE TABLE calendar_slot (id SERIAL PRIMARY KEY, start_time TIMESTAMP, end_time TIMESTAMP);
             CREATE TABLE calendar_item (id SERIAL PRIMARY KEY, calendar_slot_id INT, item_kind TEXT, item_ref_id INT,
                 title TEXT, position INT, duration_minutes INT, start_minute INT, start_time TIMESTAMP,

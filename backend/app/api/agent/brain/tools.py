@@ -34,6 +34,10 @@ _CATALOGUE = {
                     {"kind": S, "limit": I}, []),
     "review_stats": ("read", r.t_review_stats, "Spaced-repetition state: due cards, retention, weakest concepts.", {}, []),
     "schedule": ("read", r.t_schedule, "Calendar events and today's tasks for the next days.", {"days": I}, []),
+    "recurring_tasks": ("read", r.t_recurring_tasks, "List active recurring task schedules and their occurrence "
+                        "templates. These are tasks, not calendar events. Search by a word in the actual task "
+                        "name; if no match, try a shorter term or list without a query before concluding it "
+                        "does not exist. Use next_offset for more pages.", {"query": S, "offset": I}, []),
     "find_calendar_events": ("read", r.t_find_calendar_events, "Search all future calendar events by title substring "
                              "without generating occurrences. Use next_offset for more pages. Matching template IDs "
                              "are ambiguous, and no match does not prove an event is manual.",
@@ -96,6 +100,10 @@ _CATALOGUE = {
     "create_task": ("act", w.t_create_task, "Add a one-off task to the owner's daily tasks.",
                     {"title": S, "date": S,
                      "part_of_day": {"type": "string", "enum": ["morning", "afternoon", "evening"]}}, ["title"]),
+    "stop_recurring_tasks": ("act", w.t_stop_recurring_tasks, "Disable all active recurring schedules for specific "
+                             "task IDs after the owner requests it. Use recurring_tasks first to identify them. "
+                             "Existing occurrences, including today, and task history remain unchanged.",
+                             {"task_ids": IDS}, ["task_ids"]),
     "log_water": ("act", w.t_log_water, "Record today's water only when the owner reports drinking it. "
                   "Use amount with the explicit quantity in ml, or goal when the owner says they reached the "
                   "daily goal; goal adds only the amount still missing. Never guess a quantity.",
@@ -184,6 +192,7 @@ UI_TEXT = {
     "list_issues": ("Note issues", "Unfinished or thin notes, broken links, duplicates, fading concepts."),
     "review_stats": ("Review stats", "Due cards, retention and your weakest concepts."),
     "schedule": ("Calendar & tasks", "Your upcoming events and today's tasks."),
+    "recurring_tasks": ("Recurring tasks", "Inspect active recurring task schedules and templates."),
     "find_calendar_events": ("Search calendar", "Find future events across the calendar without generating them."),
     "calendar_templates": ("Weekly templates", "Read recurring weekly calendar templates."),
     "calendar_series": ("Recurring series", "Read recurring calendar series and their latest edits."),
@@ -207,6 +216,7 @@ UI_TEXT = {
     "link_concept_project": ("Link concepts to projects", "Connect Intel concepts with the projects they belong to."),
     "create_reminder": ("Reminders", "Show reminders on the dashboard and your watch."),
     "create_task": ("Tasks", "Add one-off tasks to your daily list."),
+    "stop_recurring_tasks": ("Stop recurring tasks", "Disable requested recurring task schedules, preserving existing tasks."),
     "log_water": ("Water intake", "Record an explicitly reported amount or completion of today's water goal."),
     "create_calendar_event": ("Calendar blocks", "Create requested events after an independent intent check."),
     "create_recurring_event": ("Recurring calendar events", "Create requested repeating events after an independent intent check."),

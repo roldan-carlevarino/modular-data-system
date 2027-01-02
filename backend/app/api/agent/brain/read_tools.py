@@ -144,6 +144,32 @@ def t_calendar_templates(cur):
     """)
 
 
+def t_recurring_tasks(cur, query=None, offset=0):
+    if query is not None and (not isinstance(query, str) or not 1 <= len(query.strip()) <= 100):
+        raise ToolError("query must contain 1-100 characters")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ToolError("offset must be a nonnegative integer")
+    rows = fetch_all(cur, """
+        SELECT t.id, t.name,
+               (SELECT jsonb_agg(to_jsonb(s) ORDER BY to_jsonb(s)::text)
+                FROM task_schedule s WHERE s.task_id = t.id AND s.active = TRUE) AS schedules,
+               (SELECT jsonb_agg(to_jsonb(tp) ORDER BY to_jsonb(tp)::text)
+                FROM task_occurrences_template tp WHERE tp.task_id = t.id) AS templates
+        FROM task t
+        WHERE (%s::text IS NULL OR strpos(lower(t.name), lower(%s)) > 0)
+          AND EXISTS (SELECT 1 FROM task_schedule s WHERE s.task_id = t.id AND s.active = TRUE)
+        ORDER BY t.id LIMIT 11 OFFSET %s
+    """, (query.strip() if query else None, query.strip() if query else None, offset))
+    tasks = []
+    for row in rows[:10]:
+        if len(json.dumps(tasks + [row], ensure_ascii=False)) > 5000:
+            if not tasks:
+                raise ToolError("task schedule details are too large to inspect safely")
+            break
+        tasks.append(row)
+    return {"tasks": tasks, "next_offset": offset + len(tasks) if len(rows) > len(tasks) else None}
+
+
 def t_find_calendar_events(cur, query, offset=0):
     from agent.calendar_changes import matching_events
 

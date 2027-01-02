@@ -43,6 +43,9 @@ def undo_action(cur, action_id):
     elif kind == "weekly_templates_stop":
         from agent.calendar_changes import undo_stop
         undo_stop(cur, undo)
+    elif kind == "task_schedules_stop":
+        from agent.task_changes import undo_stop_recurring_tasks
+        undo_stop_recurring_tasks(cur, undo)
     elif kind == "calendar_delete":
         from agent.calendar_changes import undo_delete
         undo_delete(cur, undo)

@@ -171,6 +171,11 @@ def t_create_task(cur, title, date=None, part_of_day="morning"):
     d = parse_date(date)
     if part_of_day not in ("morning", "afternoon", "evening"):
         raise ToolError("part_of_day must be morning, afternoon or evening")
+    verification = None
+    if ctx.get("trigger") == "chat":
+        from agent.calendar_changes import _verify
+        verification = _verify("create_task", {"title": title, "date": d.isoformat(),
+                                                "part_of_day": part_of_day}, {})
     if fetch_one(cur, """SELECT 1 AS x FROM task_occurrences o JOIN task t ON t.id = o.task_id
                     WHERE o.date = %s AND LOWER(t.name) = LOWER(%s)""", (d, title)):
         raise ToolError("that task already exists on that day")
@@ -181,6 +186,9 @@ def t_create_task(cur, title, date=None, part_of_day="morning"):
                    VALUES (%s, %s, %s, FALSE, %s, 0)""", (task_id, d, pos, part_of_day))
     action_id = log_brain_action(cur, "create_task", f"Agent: task «{title}» on {d.isoformat()}",
                      {"type": "task_create", "task_id": task_id}, "task", task_id)
+    if verification:
+        from agent.calendar_changes import _mark_verified
+        _mark_verified(cur, action_id, verification, source="brain_task")
     return {"ok": True, "action_id": action_id}
 
 
@@ -441,6 +449,11 @@ def t_reschedule_calendar_event(cur, item_id, date, start):
 def t_delete_calendar_event(cur, item_id):
     from agent.calendar_changes import delete_event
     return delete_event(cur, item_id)
+
+
+def t_stop_recurring_tasks(cur, task_ids):
+    from agent.task_changes import stop_recurring_tasks
+    return stop_recurring_tasks(cur, task_ids)
 
 
 def t_delete_matching_calendar_events(cur, query):

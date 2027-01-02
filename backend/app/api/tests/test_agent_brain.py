@@ -649,6 +649,120 @@ class VerifiedCalendarTests(AgentDBTestCase):
         self.assertIn("no event was created", step["error"])
         self.assertFalse(self.sql("SELECT id FROM calendar_item WHERE title LIKE '%%Delete Breakfast%%'"))
 
+    def test_removal_clarification_never_creates_substitute_task(self):
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        context = {"trigger": "chat", "owner_messages": ["en las tasks"],
+                   "calendar_context": [{"role": "owner", "text": "desactiva las task recurrentes de clean dishes"}]}
+        with patch.dict(ctx, context, clear=True), patch.object(brain_llm, "complete") as verifier:
+            with self.assertRaisesRegex(ToolError, "no task was created"):
+                brain_session.execute_tool(cur, "create_task",
+                                           {"title": "Deactivate recurring clean dishes tasks"}, {"writes": 0})
+            verifier.assert_not_called()
+        self.db.rollback()
+        self.assertFalse(self.sql("SELECT id FROM task WHERE name LIKE '%%Deactivate recurring%%'"))
+
+    def test_explicit_chat_task_creation_is_verified(self):
+        request = "Crea una tarea para desactivar las tareas recurrentes"
+        result = self.run_tool("create_task", request, title="Desactivar tareas recurrentes")
+        self.assertEqual(self.sql("SELECT source FROM agent_action WHERE id = %s", result["action_id"])[0][0],
+                         "brain_task")
+        self.assertTrue(self.sql("SELECT id FROM task WHERE name = %s", "Desactivar tareas recurrentes"))
+
+    def test_recurring_tasks_paginates_without_losing_matches(self):
+        from agent.brain import read_tools
+
+        self.sql("""INSERT INTO task (name) SELECT 'Page ' || n FROM generate_series(1, 11) n""")
+        self.sql("""INSERT INTO task_schedule (task_id, interval_days, start_date, active)
+                    SELECT id, 1, %s, TRUE FROM task WHERE name LIKE 'Page %%'""", local_today())
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        first = read_tools.t_recurring_tasks(cur, query="Page")
+        second = read_tools.t_recurring_tasks(cur, query="Page", offset=first["next_offset"])
+        ids = [row["id"] for row in first["tasks"] + second["tasks"]]
+        self.assertEqual(len(ids), 11)
+        self.assertEqual(len(set(ids)), 11)
+        self.assertIsNone(second["next_offset"])
+
+    def test_stop_recurring_tasks_preserves_existing_occurrences_and_undoes(self):
+        from agent.brain import read_tools
+
+        task = self.sql("INSERT INTO task (name) VALUES ('Dishes') RETURNING id")[0][0]
+        other = self.sql("INSERT INTO task (name) VALUES ('Laundry') RETURNING id")[0][0]
+        today = local_today()
+        self.sql("""INSERT INTO task_schedule (task_id, interval_days, start_date, active)
+                    VALUES (%s, 1, %s, TRUE), (%s, 7, %s, TRUE), (%s, 30, %s, FALSE),
+                           (%s, 1, %s, TRUE)""",
+                 task, today, task, today, task, today, other, today)
+        self.sql("""INSERT INTO task_occurrences_template (task_id, occurrence, position)
+                    VALUES (%s, 'morning', 10), (%s, 'evening', 20)""", task, task)
+        self.sql("""INSERT INTO task_occurrences (task_id, date, completed, occurrence)
+                    VALUES (%s, %s, FALSE, 'morning'), (%s, %s, TRUE, 'evening'),
+                           (%s, %s, FALSE, 'morning')""", task, today, task, today, task, today + timedelta(days=1))
+        self.sql("""INSERT INTO task_log (task_id, date, weekday, position, completed)
+                    VALUES (%s, %s, 0, 10, TRUE)""", task, today - timedelta(days=1))
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        found = read_tools.t_recurring_tasks(cur, query="dishes")
+        self.assertEqual([r["id"] for r in found["tasks"]], [task])
+        self.assertEqual(len(found["tasks"][0]["schedules"]), 2)
+        before_occurrences = self.sql("SELECT id, date, completed, occurrence FROM task_occurrences "
+                                      "WHERE task_id = %s ORDER BY id", task)
+        result = self.run_tool("stop_recurring_tasks", "Desactiva la recurrencia de Dishes, conserva lo de hoy",
+                               task_ids=[task])
+        self.assertEqual(result["schedules_stopped"], 2)
+        self.assertEqual(self.sql("SELECT active FROM task_schedule WHERE task_id = %s ORDER BY id", task),
+                         [(False,), (False,), (False,)])
+        self.assertEqual(self.sql("SELECT active FROM task_schedule WHERE task_id = %s", other), [(True,)])
+        self.assertEqual(self.sql("SELECT id, date, completed, occurrence FROM task_occurrences "
+                                  "WHERE task_id = %s ORDER BY id", task), before_occurrences)
+        self.assertTrue(self.sql("SELECT task_id FROM task_log WHERE task_id = %s", task))
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"))
+        self.assertEqual(self.sql("SELECT active FROM task_schedule WHERE task_id = %s ORDER BY id", task),
+                         [(True,), (True,), (False,)])
+        self.assertEqual(self.sql("SELECT id, date, completed, occurrence FROM task_occurrences "
+                                  "WHERE task_id = %s ORDER BY id", task), before_occurrences)
+
+    def test_stop_recurring_tasks_rejects_concurrent_changes_and_unsafe_undo(self):
+        import psycopg2
+
+        task = self.sql("INSERT INTO task (name) VALUES ('Concurrent dishes') RETURNING id")[0][0]
+        self.sql("""INSERT INTO task_schedule (task_id, interval_days, start_date, active)
+                    VALUES (%s, 1, %s, TRUE)""", task, local_today())
+        def concurrent_edit(*args):
+            conn = psycopg2.connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE task_schedule SET interval_days = 2 WHERE task_id = %s", (task,))
+                conn.commit()
+            finally:
+                conn.close()
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        with patch("agent.task_changes._verify", side_effect=concurrent_edit):
+            with self.assertRaises(ToolError):
+                brain_session.execute_tool(cur, "stop_recurring_tasks", {"task_ids": [task]}, {"writes": 0})
+        self.db.rollback()
+        self.assertEqual(self.sql("SELECT active, interval_days FROM task_schedule WHERE task_id = %s", task),
+                         [(True, 2)])
+        result = self.run_tool("stop_recurring_tasks", "Desactiva Concurrent dishes", task_ids=[task])
+        self.sql("UPDATE task SET name = 'Changed' WHERE id = %s", task)
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"), code=409)
+        self.assertEqual(self.sql("SELECT active FROM task_schedule WHERE task_id = %s", task), [(False,)])
+
+    def test_stopped_schedule_is_not_generated_by_daily_cron(self):
+        stopped = self.sql("INSERT INTO task (name) VALUES ('Stop future') RETURNING id")[0][0]
+        active = self.sql("INSERT INTO task (name) VALUES ('Keep future') RETURNING id")[0][0]
+        future = local_today() + timedelta(days=1)
+        self.sql("""INSERT INTO task_schedule (task_id, interval_days, start_date, active)
+                    VALUES (%s, 1, %s, TRUE), (%s, 1, %s, TRUE)""", stopped, future, active, future)
+        self.sql("""INSERT INTO task_occurrences_template (task_id, occurrence, position)
+                    VALUES (%s, 'morning', 10), (%s, 'morning', 20)""", stopped, active)
+        self.run_tool("stop_recurring_tasks", "Desactiva Stop future", task_ids=[stopped])
+        cron = runpy.run_path(str(Path(__file__).resolve().parents[3] / "crons" / "cron_task.py"))
+        with patch.dict(cron["create_daily_tasks"].__globals__, {"_local_today": lambda: future}):
+            cron["create_daily_tasks"]()
+        self.assertFalse(self.sql("SELECT id FROM task_occurrences WHERE task_id = %s AND date = %s",
+                                  stopped, future))
+        self.assertTrue(self.sql("SELECT id FROM task_occurrences WHERE task_id = %s AND date = %s",
+                                 active, future))
+
     def test_chat_creates_after_independent_check_without_approval(self):
         tomorrow = (local_today() + timedelta(days=1)).isoformat()
         request = "Crea una cita mañana a las 11"

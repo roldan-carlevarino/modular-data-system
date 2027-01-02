@@ -42,7 +42,7 @@ loop — up to `AGENT_MAX_STEPS` (20) tool calls — until it calls `finish`:
 | `search_notes`, `read_concept`, `read_block`, `concept_tree` | `patch_block` — **proposes** an exact small edit (find/replace once, can't remove > 20 %) |
 | `list_issues` (detector findings) | `request_writing` — complete / rewrite (→ **proposal**) / create (direct), written by the Mac with the model's instructions |
 | `review_stats` (due, retention, weakest concepts) | `create_concept`; `move_concept` (→ **proposal**) |
-| `schedule` (calendar + tasks), `find_calendar_events`, `calendar_templates`, `calendar_series`, `focus_stats` (pomodoro per project), `projects` | `create_reminder` (max 5 open), `create_task`, calendar actions |
+| `schedule` (calendar + tasks), `recurring_tasks`, `find_calendar_events`, `calendar_templates`, `calendar_series`, `focus_stats` (pomodoro per project), `projects` | `create_reminder` (max 5 open), `create_task`, `stop_recurring_tasks`, calendar actions |
 | `library` (search/status), `read_library_item` (summary, your notes, highlights) | `link_concept_project` (metadata only) |
 | `search_sources` (Knowledge Engine chunks, to ground what it writes) | `remember` / `forget` (its long-term memory, max 40 entries) |
 | `welfare_today`, `health` (gym, water, weight, sleep/stress, menu) | `log_water`, `reply` (chat) |
@@ -56,6 +56,12 @@ tool calls per session, and the daily AI spending limit remains in effect. The f
 
 ### Water and calendar
 
+- Recurring tasks are separate from calendar events. The agent can inspect active task schedules and
+  their occurrence templates, then stop selected task schedules after an independent intent check.
+  Stopping affects only future generation: existing occurrences, including today, and history remain.
+  The action is audited and undoable unless the task, schedules or templates changed afterwards.
+  Task creation requested in chat is independently checked too; it cannot substitute a reminder task
+  for the action requested by the owner.
 - When you state a quantity of water, the agent can add that amount; when you explicitly say you
   reached the daily goal, it can record the difference up to the configured goal. It must ask if the
   amount or intent is unclear. Undo adds a compensating log entry rather than removing later entries.

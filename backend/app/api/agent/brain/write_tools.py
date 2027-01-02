@@ -466,6 +466,13 @@ def t_stop_weekly_templates(cur, template_ids, exclude_item_ids=None):
     return stop_templates(cur, template_ids, exclude_item_ids)
 
 
+def t_replace_weekly_templates(cur, template_ids, title, start_date, start, duration_minutes, frequency,
+                               repeat_forever, interval=1, weekdays=None, end_date=None, exclude_item_ids=None):
+    from agent.calendar_changes import replace_templates
+    return replace_templates(cur, template_ids, title, start_date, start, duration_minutes, frequency,
+                             repeat_forever, interval, weekdays, end_date, exclude_item_ids)
+
+
 def t_remember(cur, text):
     text = (text or "").strip()[:500]
     if not text:

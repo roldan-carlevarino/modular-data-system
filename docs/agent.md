@@ -81,6 +81,9 @@ tool calls per session, and the daily AI spending limit remains in effect. The f
   future events; otherwise the agent should ask. Specific IDs may be excluded. Past events and newer
   recurrence series are not removed. Calendar changes during verification abort the action; undo restores
   the recorded rows only if safe. The calendar API and cron must be deployed together for their shared lock.
+- A requested replacement of weekly templates with a new recurring series is one independently verified,
+  atomic and undoable action. It currently starts today at a future time. Removing matching events requires
+  explicit acceptance that they may be manual; selected matches can instead be preserved.
 - Deleting one calendar event is a separate action. Deleting a generated occurrence leaves its newer
   recurrence series active; the deleted occurrence does not reappear, and undo restores its link if unchanged.
 - A paginated title search can inspect future events without generating occurrences. A separately verified

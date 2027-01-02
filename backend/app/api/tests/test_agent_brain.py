@@ -956,6 +956,126 @@ class VerifiedCalendarTests(AgentDBTestCase):
         self.assertEqual(self.sql("SELECT active FROM calendar_weekly_template WHERE id = %s", template)[0][0], True)
         self.assertTrue(self.sql("SELECT id FROM calendar_item WHERE id = %s", future_id))
 
+    def test_replace_templates_is_atomic_and_undoes_both_halves(self):
+        today = local_today()
+        future, past = today + timedelta(days=7), today - timedelta(days=7)
+        templates = [row[0] for row in self.sql("""INSERT INTO calendar_weekly_template
+            (day_of_week, start_hour, start_minute, duration_minutes, title, item_kind)
+            SELECT d, 18, 0, 60, 'Replacement dinner', 'note' FROM generate_series(0, 6) d RETURNING id""")]
+        def item(day):
+            return self.sql("""INSERT INTO calendar_item
+                (item_kind, title, duration_minutes, start_minute, start_time, end_time, featured)
+                VALUES ('note', 'Replacement dinner', 60, 0, %s::date + time '18:00',
+                        %s::date + time '19:00', FALSE) RETURNING id""", day, day)[0][0]
+        past_id, future_id = item(past), item(future)
+        request = "Sustituye Dinner, incluidos los eventos coincidentes aunque puedan ser manuales"
+        with patch.object(calendar_changes, "local_now", return_value=datetime.combine(today, time(12))):
+            result = self.run_tool("replace_weekly_templates", request, template_ids=templates,
+                                   title="Replacement dinner", start_date=today.isoformat(), start="21:00",
+                                   duration_minutes=60, frequency="daily", repeat_forever=True)
+        self.assertEqual(result["events_removed"], [future_id])
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM calendar_weekly_template WHERE id = ANY(%s) AND active",
+                                  templates), [(0,)])
+        self.assertTrue(self.sql("SELECT id FROM calendar_item WHERE id = %s", past_id))
+        self.assertFalse(self.sql("SELECT id FROM calendar_item WHERE id = %s", future_id))
+        self.assertTrue(self.sql("SELECT id FROM calendar_recurrence WHERE id = %s", result["recurrence_id"]))
+        self.assertEqual(self.sql("SELECT kind FROM agent_action WHERE id = %s", result["action_id"]),
+                         [("replace_weekly_templates",)])
+        occurrence = self.sql("""SELECT item_id FROM calendar_recurrence_occurrence
+                                 WHERE recurrence_id = %s ORDER BY occurrence_date LIMIT 1""",
+                              result["recurrence_id"])[0][0]
+        self.sql("UPDATE calendar_item SET title = 'Edited' WHERE id = %s", occurrence)
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"), code=409)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM calendar_weekly_template WHERE id = ANY(%s) AND active",
+                                  templates), [(0,)])
+        self.assertFalse(self.sql("SELECT id FROM calendar_item WHERE id = %s", future_id))
+        self.sql("UPDATE calendar_item SET title = '🤖 Replacement dinner' WHERE id = %s", occurrence)
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"))
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM calendar_weekly_template WHERE id = ANY(%s) AND active",
+                                  templates), [(7,)])
+        self.assertTrue(self.sql("SELECT id FROM calendar_item WHERE id = %s", future_id))
+        self.assertFalse(self.sql("SELECT id FROM calendar_recurrence WHERE id = %s", result["recurrence_id"]))
+
+    def test_replacement_refusal_leaves_both_templates_and_series_unchanged(self):
+        today = local_today()
+        template = self.sql("""INSERT INTO calendar_weekly_template
+            (day_of_week, start_hour, start_minute, duration_minutes, title, item_kind)
+            VALUES (%s, 18, 0, 60, 'Refused dinner', 'note') RETURNING id""", today.weekday())[0][0]
+        def refuse(messages, tools, **kwargs):
+            payload = json.loads(messages[-1]["content"])
+            self.assertEqual(payload["operation"], "replace_weekly_templates")
+            self.assertEqual(payload["calendar_data"]["templates"][0]["id"], template)
+            return {"tool_calls": [{"name": "calendar_intent_decision", "arguments": json.dumps(
+                {"allowed": False, "operation": "replace_weekly_templates", "owner_quote": "sí",
+                 "reason": "manual events not authorized"})}]}
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        with patch.object(calendar_changes, "local_now", return_value=datetime.combine(today, time(12))), \
+             patch.dict(ctx, {"trigger": "chat", "owner_messages": ["sí"]}, clear=True), \
+             patch.object(brain_llm, "complete", side_effect=refuse):
+            with self.assertRaises(ToolError):
+                brain_session.execute_tool(cur, "replace_weekly_templates",
+                    {"template_ids": [template], "title": "Refused dinner", "start_date": today.isoformat(),
+                     "start": "21:00", "duration_minutes": 60, "frequency": "daily", "repeat_forever": True},
+                    {"writes": 0})
+        self.db.rollback()
+        self.assertEqual(self.sql("SELECT active FROM calendar_weekly_template WHERE id = %s", template), [(True,)])
+        self.assertFalse(self.sql("SELECT id FROM calendar_recurrence WHERE title = '🤖 Refused dinner'"))
+
+    def test_replacement_aborts_if_templates_change_during_verification(self):
+        import psycopg2
+
+        today = local_today()
+        template = self.sql("""INSERT INTO calendar_weekly_template
+            (day_of_week, start_hour, start_minute, duration_minutes, title, item_kind)
+            VALUES (%s, 18, 0, 60, 'Concurrent dinner', 'note') RETURNING id""", today.weekday())[0][0]
+        def verify(*args, **kwargs):
+            conn = psycopg2.connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE calendar_weekly_template SET title = 'Changed dinner' WHERE id = %s",
+                                (template,))
+                conn.commit()
+            finally:
+                conn.close()
+            return {"reason": "authorized"}
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        with patch.object(calendar_changes, "local_now", return_value=datetime.combine(today, time(12))), \
+             patch.object(calendar_changes, "_verify", side_effect=verify):
+            with self.assertRaisesRegex(ToolError, "changed"):
+                brain_session.execute_tool(cur, "replace_weekly_templates",
+                    {"template_ids": [template], "title": "Concurrent dinner", "start_date": today.isoformat(),
+                     "start": "21:00", "duration_minutes": 60, "frequency": "daily", "repeat_forever": True},
+                    {"writes": 0})
+        self.db.rollback()
+        self.assertEqual(self.sql("SELECT active, title FROM calendar_weekly_template WHERE id = %s", template),
+                         [(True, "Changed dinner")])
+        self.assertFalse(self.sql("SELECT id FROM calendar_recurrence WHERE title = '🤖 Concurrent dinner'"))
+
+    def test_replacement_rolls_back_if_actual_creation_fails(self):
+        from agent.brain import write_tools
+
+        today = local_today()
+        template = self.sql("""INSERT INTO calendar_weekly_template
+            (day_of_week, start_hour, start_minute, duration_minutes, title, item_kind)
+            VALUES (%s, 18, 0, 60, 'Failed dinner', 'note') RETURNING id""", today.weekday())[0][0]
+        create = write_tools._apply_create_recurring_event
+        calls = 0
+        def fail_second(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise ToolError("creation failed")
+            return create(*args, **kwargs)
+        with patch.object(calendar_changes, "local_now", return_value=datetime.combine(today, time(12))), \
+             patch.object(write_tools, "_apply_create_recurring_event", side_effect=fail_second):
+            with self.assertRaisesRegex(ToolError, "creation failed"):
+                self.run_tool("replace_weekly_templates", "Replace dinner including possible manual matches",
+                              template_ids=[template], title="Failed dinner", start_date=today.isoformat(),
+                              start="21:00", duration_minutes=60, frequency="daily", repeat_forever=True)
+        self.assertEqual(self.sql("SELECT active FROM calendar_weekly_template WHERE id = %s", template), [(True,)])
+        self.assertFalse(self.sql("SELECT id FROM calendar_recurrence WHERE title = '🤖 Failed dinner'"))
+        self.assertFalse(self.sql("SELECT id FROM agent_action WHERE undo::text LIKE %s", "%Failed dinner%"))
+
     def test_changed_event_aborts_stop(self):
         import psycopg2
 

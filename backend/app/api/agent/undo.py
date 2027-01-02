@@ -43,6 +43,14 @@ def undo_action(cur, action_id):
     elif kind == "weekly_templates_stop":
         from agent.calendar_changes import undo_stop
         undo_stop(cur, undo)
+    elif kind == "weekly_templates_replace":
+        from agent.calendar_changes import undo_stop
+        from routers.tz import local_now
+        now = local_now().replace(tzinfo=None)
+        if any(datetime.fromisoformat(item["start_time"]) <= now for item in undo["stopped"]["items"]):
+            raise Conflict("An original event has started; restore the templates manually")
+        _undo_recurrence_create(cur, undo["created"], reject_started=True)
+        undo_stop(cur, undo["stopped"])
     elif kind == "task_schedules_stop":
         from agent.task_changes import undo_stop_recurring_tasks
         undo_stop_recurring_tasks(cur, undo)
@@ -69,36 +77,7 @@ def undo_action(cur, action_id):
         cur.execute("""INSERT INTO water_log (event, date, water_increment)
                        VALUES ('agent_undo', %s, %s)""", (undo["date"], -undo["amount_ml"]))
     elif kind == "calendar_recurrence_create":
-        from routers import calendar_recurrence
-
-        calendar_recurrence.lock(cur)
-        cur.execute("SELECT 1 FROM calendar_recurrence_revision WHERE recurrence_id = %s LIMIT 1",
-                    (undo["recurrence_id"],))
-        if cur.fetchone():
-            raise Conflict("The recurring event has been edited; undo its edits first")
-        cur.execute("""SELECT title, start_date, end_date, start_minute, duration_minutes,
-                              frequency, interval_count, weekdays, active
-                       FROM calendar_recurrence WHERE id = %s FOR UPDATE""", (undo["recurrence_id"],))
-        series = cur.fetchone()
-        actual = ({key: value.isoformat() if hasattr(value, "isoformat") else value for key, value in series.items()}
-                  if series else None)
-        if actual != undo["series"]:
-            raise Conflict("The recurring event has changed; remove it by hand")
-        cur.execute("""SELECT ro.occurrence_date, ci.id, ci.title, ci.item_kind, ci.start_time, ci.end_time,
-                              ci.duration_minutes, ci.featured
-                       FROM calendar_recurrence_occurrence ro JOIN calendar_item ci ON ci.id = ro.item_id
-                       WHERE ro.recurrence_id = %s FOR UPDATE OF ci""", (undo["recurrence_id"],))
-        occurrences = cur.fetchall()
-        for item in occurrences:
-            start = datetime.combine(item["occurrence_date"], time.min) + timedelta(minutes=series["start_minute"])
-            if (item["title"] != series["title"] or item["item_kind"] != "note" or item["featured"] or
-                    item["start_time"] != start or item["end_time"] != start + timedelta(minutes=series["duration_minutes"])
-                    or item["duration_minutes"] != series["duration_minutes"]):
-                raise Conflict("An occurrence was edited; remove the recurring event by hand")
-        ids = [item["id"] for item in occurrences]
-        if ids:
-            cur.execute("DELETE FROM calendar_item WHERE id = ANY(%s)", (ids,))
-        cur.execute("DELETE FROM calendar_recurrence WHERE id = %s", (undo["recurrence_id"],))
+        _undo_recurrence_create(cur, undo)
     elif kind == "calendar_move":
         cur.execute("""SELECT title, item_kind, featured, calendar_slot_id, start_minute, start_time,
                               end_time, duration_minutes FROM calendar_item WHERE id = %s FOR UPDATE""",
@@ -122,6 +101,42 @@ def undo_action(cur, action_id):
     cur.execute("UPDATE agent_action SET status = 'undone', undone_at = NOW() WHERE id = %s", (action_id,))
     if a["finding_id"]:
         set_finding(cur, a["finding_id"], "dismissed")
+
+
+def _undo_recurrence_create(cur, undo, *, reject_started=False):
+    from routers import calendar_recurrence
+    from routers.tz import local_now
+
+    calendar_recurrence.lock(cur)
+    cur.execute("SELECT 1 FROM calendar_recurrence_revision WHERE recurrence_id = %s LIMIT 1",
+                (undo["recurrence_id"],))
+    if cur.fetchone():
+        raise Conflict("The recurring event has been edited; undo its edits first")
+    cur.execute("""SELECT title, start_date, end_date, start_minute, duration_minutes,
+                          frequency, interval_count, weekdays, active
+                   FROM calendar_recurrence WHERE id = %s FOR UPDATE""", (undo["recurrence_id"],))
+    series = cur.fetchone()
+    actual = ({key: value.isoformat() if hasattr(value, "isoformat") else value for key, value in series.items()}
+              if series else None)
+    if actual != undo["series"]:
+        raise Conflict("The recurring event has changed; remove it by hand")
+    cur.execute("""SELECT ro.occurrence_date, ci.id, ci.title, ci.item_kind, ci.start_time, ci.end_time,
+                          ci.duration_minutes, ci.featured
+                   FROM calendar_recurrence_occurrence ro JOIN calendar_item ci ON ci.id = ro.item_id
+                   WHERE ro.recurrence_id = %s FOR UPDATE OF ci""", (undo["recurrence_id"],))
+    occurrences = cur.fetchall()
+    for item in occurrences:
+        if reject_started and item["start_time"] <= local_now().replace(tzinfo=None):
+            raise Conflict("An occurrence has started; restore the templates manually")
+        start = datetime.combine(item["occurrence_date"], time.min) + timedelta(minutes=series["start_minute"])
+        if (item["title"] != series["title"] or item["item_kind"] != "note" or item["featured"] or
+                item["start_time"] != start or item["end_time"] != start + timedelta(minutes=series["duration_minutes"])
+                or item["duration_minutes"] != series["duration_minutes"]):
+            raise Conflict("An occurrence was edited; remove the recurring event by hand")
+    ids = [item["id"] for item in occurrences]
+    if ids:
+        cur.execute("DELETE FROM calendar_item WHERE id = ANY(%s)", (ids,))
+    cur.execute("DELETE FROM calendar_recurrence WHERE id = %s", (undo["recurrence_id"],))
 
 
 def undo_brain_action(cur, undo_data):

@@ -154,6 +154,17 @@ _CATALOGUE = {
                               "Use exclude_item_ids to preserve specific matches. Past events and newer recurring "
                               "series are not changed.",
                               {"template_ids": IDS, "exclude_item_ids": IDS}, ["template_ids"]),
+    "replace_weekly_templates": ("act", w.t_replace_weekly_templates, "Atomically replace selected weekly templates "
+                                 "and matching future events with a new recurring series. First inspect templates; "
+                                 "matching events may be manual and require explicit owner acceptance before removal. "
+                                 "Use exclude_item_ids to preserve matches. The new series must start today at a "
+                                 "future time. Report conflicts, removed and preserved events.",
+                                 {"template_ids": IDS, "exclude_item_ids": IDS, "title": S, "start_date": S,
+                                  "start": S, "duration_minutes": I,
+                                  "frequency": {"type": "string", "enum": ["daily", "weekly", "monthly", "yearly"]},
+                                  "interval": I, "weekdays": IDS, "repeat_forever": {"type": "boolean"}, "end_date": S},
+                                 ["template_ids", "title", "start_date", "start", "duration_minutes",
+                                  "frequency", "repeat_forever"]),
     # --- communicate / memory ---
     "reply": ("communicate", w.t_reply, "Send a message to the owner (dashboard chat). Answer his questions with "
               "it; outside a conversation use it sparingly.", {"text": S}, ["text"]),
@@ -225,6 +236,7 @@ UI_TEXT = {
     "delete_calendar_event": ("Delete events", "Delete a requested event after an independent intent check."),
     "delete_matching_calendar_events": ("Delete matching events", "Delete requested future events, protecting known recurring events."),
     "stop_weekly_templates": ("Stop weekly templates", "Stop requested templates and remove matching future events."),
+    "replace_weekly_templates": ("Replace weekly templates", "Replace requested templates with a recurring series."),
     "weekly_review": ("Weekly review", "A per-goal summary every week."),
     "remember": ("Remember", "Keep long-term notes about your preferences and plans."),
     "forget": ("Forget", "Remove memory entries that are out of date."),

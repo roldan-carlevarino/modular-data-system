@@ -22,7 +22,7 @@ _DECISION = {
                 "operation": {"type": "string", "enum": [
                     "create_calendar_event", "create_recurring_event", "edit_recurring_event",
                     "reschedule_calendar_event", "delete_calendar_event", "delete_matching_calendar_events",
-                    "stop_weekly_templates", "create_task", "stop_recurring_tasks",
+                    "stop_weekly_templates", "replace_weekly_templates", "create_task", "stop_recurring_tasks",
                 ]},
                 "owner_quote": {"type": "string"},
                 "reason": {"type": "string"},
@@ -48,6 +48,9 @@ Weekly templates and newer recurrence series are different. Weekly template matc
 created: allow deleting them only if the owner requested all matching future events, not just events
 provably produced by a template. For a bulk deletion, lack of recorded recurrence does not prove that
 an event is manual: authorize it only if the owner explicitly accepts matching events of unknown origin.
+For replace_weekly_templates, evaluate the complete replacement together: the selected templates,
+matching future events to remove, and the proposed new recurrence. Never authorize removing matching
+events of unknown origin without the owner's explicit acceptance of that possibility.
 For a series edit, check the exact series, effective date and every
 changed field, including whether similar_series makes the target ambiguous. Do not infer authorization
 to change another similar series. If no effective date was specified, an edit may start today when
@@ -370,7 +373,7 @@ def _template_snapshot(cur, ids, cutoff, lock=False):
     return templates, items
 
 
-def stop_templates(cur, template_ids, exclude_item_ids=None):
+def stop_templates(cur, template_ids, exclude_item_ids=None, *, _verification=None):
     if (not isinstance(template_ids, list) or not template_ids or len(template_ids) > 50
             or any(isinstance(i, bool) or not isinstance(i, int) or i <= 0 for i in template_ids)
             or len(set(template_ids)) != len(template_ids)):
@@ -391,9 +394,10 @@ def stop_templates(cur, template_ids, exclude_item_ids=None):
             or len(set(excluded)) != len(excluded)
             or not set(excluded).issubset({item["id"] for item in items})):
         raise ToolError("excluded IDs must be distinct IDs from the matching future events")
-    verification = _verify("stop_weekly_templates", {"template_ids": ids, "exclude_item_ids": excluded},
-                           {"templates": templates, "matching_events": items,
-                            "warning": "Matching events have no template provenance and may have been created manually."})
+    verification = _verification if _verification is not None else _verify(
+        "stop_weekly_templates", {"template_ids": ids, "exclude_item_ids": excluded},
+        {"templates": templates, "matching_events": items,
+         "warning": "Matching events have no template provenance and may have been created manually."})
     current_templates, current_items = _template_snapshot(cur, ids, cutoff, lock=True)
     if current_templates != templates or current_items != items:
         raise ToolError("templates or matching events changed during verification; no change was made")
@@ -413,6 +417,69 @@ def stop_templates(cur, template_ids, exclude_item_ids=None):
     return {"ok": True, "action_id": action_id, "templates_stopped": ids,
             "events_removed": item_ids, "events_preserved": excluded,
             "note": "Past events and newer recurring series were not changed."}
+
+
+def replace_templates(cur, template_ids, title, start_date, start, duration_minutes, frequency, repeat_forever,
+                      interval=1, weekdays=None, end_date=None, exclude_item_ids=None):
+    from agent.brain import write_tools
+    from agent.brain.prompt import get_settings
+    from agent.brain.tooling import is_paused
+
+    for tool in ("stop_weekly_templates", "create_recurring_event"):
+        if tool in get_settings(cur)["disabled_tools"] or is_paused(cur, tool):
+            raise ToolError(f"{tool} is disabled or paused; no replacement was made")
+    now = local_now().replace(tzinfo=None)
+    if start_date != now.date().isoformat():
+        raise ToolError("replacement must start today; a later start could leave a gap in the schedule")
+    try:
+        start_time = datetime.strptime(start, "%H:%M").time()
+    except (TypeError, ValueError):
+        raise ToolError("start must be HH:MM")
+    if datetime.combine(now.date(), start_time) <= now:
+        raise ToolError("the new start time must still be in the future today")
+    args = {"title": title, "start_date": start_date, "start": start, "duration_minutes": duration_minutes,
+            "frequency": frequency, "repeat_forever": repeat_forever, "interval": interval,
+            "weekdays": weekdays, "end_date": end_date}
+
+    def apply(verification):
+        stopped = stop_templates(cur, template_ids, exclude_item_ids, _verification=verification)
+        cur.execute("SELECT undo FROM agent_action WHERE id = %s", (stopped["action_id"],))
+        stop_undo = cur.fetchone()["undo"]
+        created = write_tools._apply_create_recurring_event(cur, **args)
+        cur.execute("SELECT undo FROM agent_action WHERE id = %s", (created["action_id"],))
+        create_undo = cur.fetchone()["undo"]
+        return stopped, stop_undo, created, create_undo
+
+    cur.execute("SAVEPOINT replacement_preview")
+    try:
+        stopped, stop_undo, created, _ = apply({})
+    finally:
+        cur.execute("ROLLBACK TO SAVEPOINT replacement_preview")
+        cur.execute("RELEASE SAVEPOINT replacement_preview")
+    verification = _verify("replace_weekly_templates",
+                           {"template_ids": template_ids, "exclude_item_ids": exclude_item_ids or [], **args},
+                           {"templates": stop_undo["templates"], "matching_events_to_remove": stop_undo["items"],
+                            "events_preserved": stopped["events_preserved"],
+                            "new_recurrence_preview": {k: v for k, v in created.items()
+                                                       if k not in ("action_id", "recurrence_id")},
+                            "warning": "Matching events have no template provenance and may be manual."})
+    if datetime.combine(now.date(), start_time) <= local_now().replace(tzinfo=None):
+        raise ToolError("the new start time passed during verification; no replacement was made")
+    actual_stop, actual_undo, actual_create, create_undo = apply(verification)
+    for key in ("templates", "items", "excluded_ids"):
+        if actual_undo[key] != stop_undo[key]:
+            raise ToolError("templates or matching events changed during verification; no replacement was made")
+    combined = {"type": "weekly_templates_replace", "stopped": actual_undo, "created": create_undo,
+                "verification": verification}
+    cur.execute("""UPDATE agent_action SET kind = 'replace_weekly_templates',
+                   finding_kind = 'replace_weekly_templates', summary = %s, undo = %s::jsonb,
+                   source = 'brain_calendar' WHERE id = %s""",
+                (f"Replaced {len(actual_undo['templates'])} weekly templates with a recurring event",
+                 json.dumps(combined), actual_stop["action_id"]))
+    cur.execute("DELETE FROM agent_action WHERE id = %s", (actual_create["action_id"],))
+    return {**actual_create, "action_id": actual_stop["action_id"],
+            "templates_stopped": actual_stop["templates_stopped"],
+            "events_removed": actual_stop["events_removed"], "events_preserved": actual_stop["events_preserved"]}
 
 
 def undo_stop(cur, data):

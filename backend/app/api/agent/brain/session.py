@@ -20,7 +20,6 @@ from agent.config import (
     LOCK_BRAIN_SESSION,
     MAX_ACTIONS_PER_DAY,
     MAX_STEPS,
-    MAX_WRITES_PER_SESSION,
     MIN_REACTIVE_GAP,
     REACTION_DELAY,
     RESULT_CHARS,
@@ -168,8 +167,6 @@ def execute_tool(cur, name, args, budget):
     if name in get_settings(cur)["disabled_tools"]:
         raise ToolError(f"{name} is disabled by the owner")
     if name in WRITE_TOOLS:
-        if budget["writes"] >= MAX_WRITES_PER_SESSION:
-            raise ToolError("write limit for this session reached; call finish")
         today = fetch_one(cur, """SELECT COUNT(*) AS n FROM agent_action
                              WHERE source = 'brain' AND created_at >= %s""", (local_day_start(),))["n"]
         if today >= MAX_ACTIONS_PER_DAY:

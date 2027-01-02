@@ -37,7 +37,7 @@ blocks you edited recently, its own actions in the last 24 h, **what you undid o
 reminders, writing queue, whether the Mac is online, paused actions, its memory) and then runs a tool
 loop — up to `AGENT_MAX_STEPS` (20) tool calls — until it calls `finish`:
 
-| Read | Write (at most `AGENT_MAX_WRITES_PER_SESSION` = 6 per session, `AGENT_MAX_ACTIONS_PER_DAY` = 30 per day) |
+| Read | Write (`AGENT_MAX_ACTIONS_PER_DAY` = 30 recorded brain actions per day) |
 |---|---|
 | `search_notes`, `read_concept`, `read_block`, `concept_tree` | `patch_block` — **proposes** an exact small edit (find/replace once, can't remove > 20 %) |
 | `list_issues` (detector findings) | `request_writing` — complete / rewrite (→ **proposal**) / create (direct), written by the Mac with the model's instructions |
@@ -50,6 +50,9 @@ loop — up to `AGENT_MAX_STEPS` (20) tool calls — until it calls `finish`:
 
 Module reads degrade gracefully: if a module's tables don't exist in a deployment, the tool returns
 `unavailable` instead of failing the session.
+There is no separate per-session write limit. `AGENT_MAX_STEPS` still limits tool calls per session;
+the daily action and AI spending limits remain in effect. The former `AGENT_MAX_WRITES_PER_SESSION`
+environment variable is no longer used.
 
 ### Water and calendar
 

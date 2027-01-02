@@ -165,7 +165,8 @@
       ['Model', l.model],
       ['Daily budget', money(l.daily_budget_usd)],
       ['Scheduled session', `every ${l.session_minutes} min (plus on your activity and chat)`],
-      ['Per session', `${l.max_steps} tool calls · ${l.max_writes_per_session} actions`],
+      ['Per session', l.max_writes_per_session == null ? `${l.max_steps} tool calls` :
+        `${l.max_steps} tool calls · ${l.max_writes_per_session} actions`],
       ['Per day', `${l.max_actions_per_day} actions`],
     ];
     return section('agentLimits', 'Limits', 'Configured on the server (environment variables).',

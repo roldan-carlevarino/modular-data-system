@@ -33,6 +33,25 @@ class RecurrenceRuleTests(unittest.TestCase):
 
 
 @unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "set TEST_DATABASE_URL to run against Postgres")
+class AgentSessionWriteTests(AgentDBTestCase):
+    def test_eight_writes_are_committed_in_one_session(self):
+        settings = self.ok(self.c.get("/agent/settings"))
+        self.assertIsNone(settings["limits"]["max_writes_per_session"])
+        tomorrow = (local_today() + timedelta(days=1)).isoformat()
+        calls = [call("create_task", title=f"Task {i}", date=tomorrow) for i in range(8)]
+        llm = ScriptedLLM([
+            {"content": None, "tool_calls": calls},
+            {"content": None, "tool_calls": [call("finish", summary="Tasks created")]},
+        ])
+        with patch.object(brain_llm, "chat", llm):
+            res = brain_session.run_session(force=True)
+        self.assertEqual(res["status"], "done")
+        self.assertEqual(res["writes"], 8)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM task")[0][0], 8)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM agent_action WHERE kind = 'create_task'")[0][0], 8)
+
+
+@unittest.skipUnless(os.getenv("TEST_DATABASE_URL"), "set TEST_DATABASE_URL to run against Postgres")
 class AgentCalendarAndWaterTests(AgentDBTestCase):
     def test_log_water_amount_goal_and_undo(self):
         from routers.water import _ensure_water_tables
@@ -493,9 +512,10 @@ class AgentBrainTests(AgentDBTestCase):
                          res["session_id"])
         self.assertIn("only one unsolicited", steps[1][0])
 
-    def test_write_limit_per_session(self):
+    def test_open_reminder_limit(self):
         calls = [call("create_reminder", text=f"Recordatorio {i}") for i in range(8)]
         self.sql("DELETE FROM agent_reminder")
+        self.addCleanup(self.sql, "DELETE FROM agent_reminder")
         llm = ScriptedLLM([{"content": None, "tool_calls": calls}, {"content": None, "tool_calls": [call("finish", summary="x")]}])
         with patch.object(brain_llm, "chat", llm):
             res = brain_session.run_session(force=True)

@@ -11,6 +11,31 @@ from agent.db import advisory_lock
 from tests.agent_support import AgentDBTestCase, ScriptedLLM, call
 
 
+class AgentWriteLimitTests(unittest.TestCase):
+    def test_more_than_six_writes_in_one_session(self):
+        cur = MagicMock()
+        handler = MagicMock(return_value={"ok": True})
+        budget = {"writes": 0}
+        with patch.object(brain_session, "get_settings", return_value={"disabled_tools": []}), \
+             patch.object(brain_session, "fetch_one", return_value={"n": 0}), \
+             patch.object(brain_session, "is_paused", return_value=False), \
+             patch.dict(brain_session.HANDLERS, {"create_task": handler}):
+            for i in range(8):
+                brain_session.execute_tool(cur, "create_task", {"title": f"Task {i}"}, budget)
+        self.assertEqual(handler.call_count, 8)
+        self.assertEqual(budget["writes"], 8)
+
+    def test_daily_action_limit_still_applies(self):
+        cur = MagicMock()
+        handler = MagicMock(return_value={"ok": True})
+        with patch.object(brain_session, "get_settings", return_value={"disabled_tools": []}), \
+             patch.object(brain_session, "fetch_one", return_value={"n": brain_session.MAX_ACTIONS_PER_DAY}), \
+             patch.dict(brain_session.HANDLERS, {"create_task": handler}):
+            with self.assertRaisesRegex(brain_session.ToolError, "daily action limit"):
+                brain_session.execute_tool(cur, "create_task", {"title": "Task"}, {"writes": 0})
+        handler.assert_not_called()
+
+
 def _openai_response(content="ok", prompt_tokens=1000, cached=200, completion_tokens=100):
     usage = MagicMock(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
     usage.prompt_tokens_details = MagicMock(cached_tokens=cached)

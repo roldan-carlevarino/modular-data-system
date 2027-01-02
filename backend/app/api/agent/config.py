@@ -50,7 +50,6 @@ LLM_MODEL = os.getenv("AGENT_LLM_MODEL", "gpt-4.1-mini")
 SESSION_EVERY = timedelta(minutes=_env("AGENT_SESSION_MINUTES", 60, int))
 FORCE_SESSION_EVERY = timedelta(hours=6)   # run even if nothing changed
 MAX_STEPS = _env("AGENT_MAX_STEPS", 20, int)
-MAX_WRITES_PER_SESSION = _env("AGENT_MAX_WRITES_PER_SESSION", 6, int)
 MAX_ACTIONS_PER_DAY = _env("AGENT_MAX_ACTIONS_PER_DAY", 30, int)
 MAX_OPEN_REMINDERS = 5
 MAX_MEMORY = 40

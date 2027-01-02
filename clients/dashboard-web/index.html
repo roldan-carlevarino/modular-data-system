@@ -23,7 +23,7 @@
   <link rel="stylesheet" href="math/math.css">
   <link rel="stylesheet" href="library/library.css">
   <link rel="stylesheet" href="careers/careers.css">
-  <link rel="stylesheet" href="map/map.css?v=map-explorer-1">
+  <link rel="stylesheet" href="map/map.css?v=map-physics-1">
   <link rel="stylesheet" href="system/system.css">
   <link rel="stylesheet" href="ask/ask.css">
   <link rel="stylesheet" href="agent/agent.css">
@@ -90,7 +90,7 @@
   <script defer src="math/math.js"></script>
   <script defer src="library/library.js"></script>
   <script defer src="careers/careers.js"></script>
-  <script defer src="map/map.js?v=map-explorer-1"></script>
+  <script defer src="map/map.js?v=map-physics-1"></script>
   <script defer src="ask/ask.js"></script>
 </head>
 
@@ -1986,6 +1986,7 @@
                   <option value="grid">Grid</option>
                 </select>
               </label>
+              <button id="mapPhysicsBtn" class="map-button map-button--physics" type="button" aria-pressed="false" disabled>Loading physics…</button>
               <button id="mapFitBtn" class="map-button" type="button">Fit map</button>
               <button id="mapReloadBtn" class="map-button" type="button">Refresh</button>
             </div>
@@ -2022,7 +2023,7 @@
                 <button id="mapClearFocus" class="map-focus-pill" type="button" hidden>← All connections</button>
               </div>
               <div id="mapEmpty" class="map-empty" hidden></div>
-              <div class="map-canvas-bottom">SCROLL TO ZOOM <span>·</span> DRAG TO EXPLORE</div>
+              <div id="mapCanvasHint" class="map-canvas-bottom">SCROLL TO ZOOM · DRAG NODES TO EXPLORE</div>
             </div>
             <aside id="mapInfo" class="map-inspector" aria-label="Selected node details">
               <div class="map-inspector__empty"><span class="map-inspector__icon">✳</span><strong>Follow a connection</strong><p>Select a node or search for something to see how it fits into your workspace.</p></div>

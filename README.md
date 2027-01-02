@@ -67,6 +67,8 @@ modular-data-system/
 collections and concepts visible; enable notes, Library items or attachments in the filters, or search
 for any node regardless of its visibility. Select a node to inspect its connections, focus on its direct
 neighborhood (which enables connected node types), or open a concept in Intel or an item in Library.
+The Force layout lets you drag nodes and watch their connections react; use the Physics button to pause
+or resume it. Physics starts off when the browser requests reduced motion.
 The map includes concept and collection hierarchies and note dependencies; it does not infer relationships.
 A warning indicates missing optional data, and Refresh retries loading. Choose a layout or use Fit map
 to reset the view.

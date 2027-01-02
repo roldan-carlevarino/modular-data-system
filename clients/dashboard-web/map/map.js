@@ -25,6 +25,8 @@
     loaded: false, loading: false, graph: null, cy: null, nodes: new Map(), neighbors: new Map(),
     enabled: new Set(["project", "collection", "concept"]), selected: null, focus: null, layout: "fcose",
     resultLimit: 40, connectionLimit: 60, loadVersion: 0,
+    physicsEnabled: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+    physicsReady: false, simulation: null,
   };
   let cytoscapeReady = null;
 
@@ -174,16 +176,19 @@
         "background-color": (node) => typeOf(node.data("meta")).color,
         "width": (node) => 11 + Math.min(20, Math.sqrt(node.degree()) * 3),
         "height": (node) => 11 + Math.min(20, Math.sqrt(node.degree()) * 3),
-        "border-width": 1, "border-color": "#ffffff", "border-opacity": .17,
+        "border-width": 1, "border-color": "#ffffff", "border-opacity": .32,
+        "underlay-color": (node) => typeOf(node.data("meta")).color,
+        "underlay-opacity": .12, "underlay-padding": 7,
         "label": "data(label)", "font-size": 10, "font-weight": 500, "color": "#e4e3df",
         "text-wrap": "ellipsis", "text-max-width": "130px", "text-valign": "bottom", "text-margin-y": 6,
         "text-background-color": "#17191c", "text-background-opacity": .8, "text-background-padding": 3,
         "text-opacity": 0, "min-zoomed-font-size": 7,
       }},
-      { selector: "node[degree >= 3], node.show-label, node:selected, node.hover", style: { "text-opacity": 1 } },
-      { selector: "node:selected", style: { "border-width": 3, "border-color": "#fff", "border-opacity": .9 } },
-      { selector: "edge", style: { "width": 1, "line-color": "#77808a", "opacity": .42, "curve-style": "straight" } },
-      { selector: "edge.highlight", style: { "line-color": "#e2d5bf", "opacity": .9, "width": 2, "target-arrow-shape": "triangle", "target-arrow-color": "#e2d5bf", "arrow-scale": .7 } },
+      { selector: "node[degree >= 8], node.show-label, node:selected, node.hover", style: { "text-opacity": 1 } },
+      { selector: "node.hover", style: { "underlay-opacity": .28, "underlay-padding": 12, "border-opacity": .8 } },
+      { selector: "node:selected", style: { "border-width": 3, "border-color": "#fff", "border-opacity": .9, "underlay-opacity": .3, "underlay-padding": 14 } },
+      { selector: "edge", style: { "width": 1, "line-color": "#8999b1", "opacity": .36, "curve-style": "straight" } },
+      { selector: "edge.highlight", style: { "line-color": "#f0d7b2", "opacity": .95, "width": 2, "target-arrow-shape": "triangle", "target-arrow-color": "#f0d7b2", "arrow-scale": .7 } },
       { selector: ".faded", style: { "opacity": .14, "text-opacity": 0 } },
     ];
   }
@@ -209,6 +214,66 @@
     return common;
   }
 
+  function updatePhysicsButton() {
+    const button = $("mapPhysicsBtn");
+    button.disabled = !state.physicsReady || state.layout !== "fcose";
+    button.setAttribute("aria-pressed", String(state.physicsEnabled));
+    button.textContent = !state.physicsReady ? "Physics unavailable"
+      : state.physicsEnabled ? "Physics on" : "Physics off";
+    button.title = state.layout === "fcose" ? "Toggle interactive node physics" : "Physics is available in the Force layout";
+    $("mapCanvasHint").textContent = state.physicsReady && state.physicsEnabled && state.layout === "fcose"
+      ? "SCROLL TO ZOOM · DRAG NODES TO MOVE THEIR CONNECTIONS"
+      : "SCROLL TO ZOOM · DRAG NODES TO EXPLORE";
+  }
+
+  function stopPhysics() {
+    if (state.simulation) state.simulation.stop();
+    state.simulation = null;
+  }
+
+  function startPhysics() {
+    stopPhysics();
+    const cy = state.cy;
+    if (!cy || !state.physicsReady || !state.physicsEnabled || state.layout !== "fcose" ||
+        !$("tab14").checked || document.hidden || !cy.nodes().length) return;
+
+    const nodes = cy.nodes().map((node) => ({
+      id: node.id(), x: node.position("x"), y: node.position("y"), radius: node.width() / 2,
+    }));
+    const links = cy.edges().map((edge) => ({ source: edge.source().id(), target: edge.target().id() }));
+    const simulation = window.d3.forceSimulation(nodes)
+      .force("link", window.d3.forceLink(links).id((node) => node.id)
+        .distance((link) => Math.max(70, Math.min(160, Math.hypot(link.source.x - link.target.x, link.source.y - link.target.y))))
+        .strength(.08))
+      .force("charge", window.d3.forceManyBody().strength(-180).distanceMax(400))
+      .force("collision", window.d3.forceCollide().radius((node) => node.radius + 9).strength(.8))
+      .force("x", window.d3.forceX(0).strength(.001))
+      .force("y", window.d3.forceY(0).strength(.001))
+      .alpha(.25).alphaDecay(.035).velocityDecay(.45)
+      .on("tick", () => {
+        cy.batch(() => nodes.forEach((node) => {
+          const element = cy.getElementById(node.id);
+          if (element.length && !element.grabbed()) element.position({ x: node.x, y: node.y });
+        }));
+      });
+    state.simulation = simulation;
+  }
+
+  async function loadPhysics() {
+    try {
+      await loadScripts("https://unpkg.com/d3@7.9.0/dist/d3.min.js");
+      if (!window.d3 || !window.d3.forceSimulation) throw new Error("Physics library unavailable");
+      state.physicsReady = true;
+      updatePhysicsButton();
+      startPhysics();
+    } catch (err) {
+      console.error("[map] physics failed", err);
+      updatePhysicsButton();
+      $("mapPhysicsBtn").title = "Physics could not be loaded. Refresh the map to retry.";
+      status("Physics could not be loaded. Refresh the map to retry.", true);
+    }
+  }
+
   function renderGraph(centerSelected = false) {
     if (!state.graph || !window.cytoscape) return;
     const filtered = visibleGraph();
@@ -221,6 +286,7 @@
       ...filtered.nodes.map((node) => ({ data: { id: node.id, label: labelOf(node), degree: degrees.get(node.id), meta: node } })),
       ...filtered.edges.map((edge, index) => ({ data: { id: `edge:${index}`, source: edge.source, target: edge.target, kind: edge.kind } })),
     ];
+    stopPhysics();
     if (state.cy) state.cy.destroy();
     state.cy = window.cytoscape({
       container: $("mapCanvas"), elements, style: graphStyle(), minZoom: .08, maxZoom: 4,
@@ -233,7 +299,26 @@
     });
     cy.on("mouseover", "node", (event) => event.target.addClass("hover"));
     cy.on("mouseout", "node", (event) => event.target.removeClass("hover"));
-    cy.on("zoom", () => cy.nodes().toggleClass("show-label", cy.zoom() > 1.25));
+    cy.on("grab drag free", "node", (event) => {
+      const simulation = state.simulation;
+      if (!simulation) return;
+      const node = simulation.nodes().find((entry) => entry.id === event.target.id());
+      if (!node) return;
+      node.x = event.target.position("x");
+      node.y = event.target.position("y");
+      if (event.type === "free") {
+        node.fx = null;
+        node.fy = null;
+        simulation.alphaTarget(0);
+      } else {
+        node.fx = event.target.position("x");
+        node.fy = event.target.position("y");
+        simulation.alphaTarget(.18).restart();
+      }
+    });
+    const updateLabels = () => cy.nodes().toggleClass("show-label", filtered.nodes.length <= 35 || cy.zoom() > 1.25);
+    cy.on("zoom", updateLabels);
+    updateLabels();
     const selected = state.selected && cy.getElementById(state.selected);
     if (selected && selected.length) {
       selected.select();
@@ -246,6 +331,7 @@
     status(`${filtered.nodes.length} of ${state.graph.nodes.length} nodes · ${filtered.edges.length} connections`);
     renderResults();
     renderInfo();
+    startPhysics();
   }
 
   function selectNode(id) {
@@ -289,6 +375,7 @@
       state.loaded = true;
       buildFilters();
       renderGraph();
+      if (!state.physicsReady) loadPhysics();
     } catch (err) {
       if (version !== state.loadVersion) return;
       console.error("[map] load failed", err);
@@ -353,16 +440,34 @@
     });
     $("mapLayoutSelect").addEventListener("change", (event) => {
       state.layout = event.target.value;
-      if (state.cy) state.cy.layout(layoutOptions(state.cy.nodes().length)).run();
+      stopPhysics();
+      updatePhysicsButton();
+      if (state.cy) {
+        state.cy.layout(layoutOptions(state.cy.nodes().length)).run();
+        startPhysics();
+      }
+    });
+    $("mapPhysicsBtn").addEventListener("click", () => {
+      state.physicsEnabled = !state.physicsEnabled;
+      updatePhysicsButton();
+      if (state.physicsEnabled) startPhysics();
+      else stopPhysics();
     });
     $("mapReloadBtn").addEventListener("click", load);
     const tab = $("tab14");
     const activate = () => {
-      if (!tab.checked) return;
+      if (!tab.checked) { stopPhysics(); return; }
       if (!state.loaded && !state.loading) load();
-      else if (state.cy) { state.cy.resize(); state.cy.fit(undefined, 45); }
+      else if (document.hidden) stopPhysics();
+      else if (state.cy) { state.cy.resize(); state.cy.fit(undefined, 45); startPhysics(); }
     };
-    tab.addEventListener("change", activate);
+    document.addEventListener("change", (event) => {
+      if (event.target === tab || (event.target.name && event.target.name === tab.name)) activate();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) stopPhysics();
+      else if (tab.checked) startPhysics();
+    });
     window.addEventListener("pageshow", activate);
     activate();
   }

@@ -31,6 +31,7 @@
         );
         const win = document.getElementById("fixture").contentWindow;
         const doc = win.document;
+        Object.defineProperty(doc, "hidden", { configurable: true, value: false });
         const source = new DOMParser().parseFromString(html, "text/html");
         doc.head.innerHTML = `<style>${themes}\n${core}\n${css}</style>`;
         doc.body.innerHTML = '<input type="radio" id="tab14" checked>';
@@ -56,6 +57,32 @@
         win.AgentUI = { openConcept: id => { openedConcept = id; } };
         win.eval(script);
         await waitFor(() => doc.getElementById("mapStatus").textContent.includes("3 of 5"), "initial graph");
+        await waitFor(() => !doc.getElementById("mapPhysicsBtn").disabled, "physics library");
+        const physicsButton = doc.getElementById("mapPhysicsBtn");
+        assert((physicsButton.getAttribute("aria-pressed") === "true") === !win.matchMedia("(prefers-reduced-motion: reduce)").matches,
+          "physics follows the reduced-motion preference on startup");
+        if (physicsButton.getAttribute("aria-pressed") !== "true") physicsButton.click();
+        const cy = doc.getElementById("mapCanvas")._cyreg.cy;
+        const dragged = cy.getElementById("concept:1");
+        const neighbor = cy.getElementById("concept:2");
+        const before = { ...neighbor.position() };
+        dragged.emit("grab");
+        dragged.position({ x: dragged.position("x") + 140, y: dragged.position("y") + 60 });
+        dragged.emit("drag");
+        await new Promise(resolve => setTimeout(resolve, 350));
+        dragged.emit("free");
+        assert(Math.hypot(neighbor.position("x") - before.x, neighbor.position("y") - before.y) > 2,
+          "dragging a node moves its connected neighbors");
+        physicsButton.click();
+        const paused = { ...neighbor.position() };
+        dragged.emit("grab");
+        dragged.position({ x: dragged.position("x") + 100, y: dragged.position("y") });
+        dragged.emit("drag");
+        dragged.emit("free");
+        await new Promise(resolve => setTimeout(resolve, 150));
+        assert(Math.hypot(neighbor.position("x") - paused.x, neighbor.position("y") - paused.y) < .01,
+          "pausing physics stops neighboring nodes moving");
+        physicsButton.click();
         assert(doc.getElementById("mapWarnings").textContent.includes("Attachments unavailable"), "partial data is reported");
         assert(!doc.querySelector('[data-map-type="block"]').checked, "overview starts with notes hidden");
         doc.querySelector('#mapResults [data-node-id="concept:2"]').click();
@@ -86,6 +113,7 @@
         layout.value = "grid";
         layout.dispatchEvent(new Event("change", { bubbles: true }));
         assert(layout.value === "grid", "alternative layouts remain available");
+        assert(physicsButton.disabled, "physics is disabled for non-force layouts");
         fail = true;
         doc.getElementById("mapReloadBtn").click();
         await waitFor(() => doc.getElementById("mapStatus").textContent.includes("offline"), "visible load failure");

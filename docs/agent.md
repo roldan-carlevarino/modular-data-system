@@ -42,7 +42,7 @@ loop — up to `AGENT_MAX_STEPS` (20) tool calls — until it calls `finish`:
 | `search_notes`, `read_concept`, `read_block`, `concept_tree` | `patch_block` — **proposes** an exact small edit (find/replace once, can't remove > 20 %) |
 | `list_issues` (detector findings) | `request_writing` — complete / rewrite (→ **proposal**) / create (direct), written by the Mac with the model's instructions |
 | `review_stats` (due, retention, weakest concepts) | `create_concept`; `move_concept` (→ **proposal**) |
-| `schedule` (calendar + tasks), `calendar_templates`, `calendar_series`, `focus_stats` (pomodoro per project), `projects` | `create_reminder` (max 5 open), `create_task`, calendar actions |
+| `schedule` (calendar + tasks), `find_calendar_events`, `calendar_templates`, `calendar_series`, `focus_stats` (pomodoro per project), `projects` | `create_reminder` (max 5 open), `create_task`, calendar actions |
 | `library` (search/status), `read_library_item` (summary, your notes, highlights) | `link_concept_project` (metadata only) |
 | `search_sources` (Knowledge Engine chunks, to ground what it writes) | `remember` / `forget` (its long-term memory, max 40 entries) |
 | `welfare_today`, `health` (gym, water, weight, sleep/stress, menu) | `log_water`, `reply` (chat) |
@@ -74,6 +74,12 @@ tool calls per session, and the daily AI spending limit remains in effect. The f
   the recorded rows only if safe. The calendar API and cron must be deployed together for their shared lock.
 - Deleting one calendar event is a separate action. Deleting a generated occurrence leaves its newer
   recurrence series active; the deleted occurrence does not reappear, and undo restores its link if unchanged.
+- A paginated title search can inspect future events without generating occurrences. A separately verified
+  bulk action deletes matching future events (up to 500 matches), preserving recorded series and events
+  matching any known weekly template, including inactive ones. Missing provenance does not prove that an
+  event was manual: events from deleted or edited templates may be indistinguishable, so deletion requires
+  explicit authorization for matching events of unknown origin. The action records deleted rows for undo,
+  checks for concurrent changes and refuses unsafe restoration. Past events are preserved.
 - Historical undo pauses from the old unverified calendar tools no longer prevent checked calendar
   actions. Repeated undo of checked actions can still pause the corresponding tool; explicitly disabled
   tools remain disabled. Checked actions remain recorded in the audit trail.

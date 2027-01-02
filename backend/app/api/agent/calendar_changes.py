@@ -21,7 +21,8 @@ _DECISION = {
                 "allowed": {"type": "boolean"},
                 "operation": {"type": "string", "enum": [
                     "create_calendar_event", "create_recurring_event", "edit_recurring_event",
-                    "reschedule_calendar_event", "delete_calendar_event", "stop_weekly_templates",
+                    "reschedule_calendar_event", "delete_calendar_event", "delete_matching_calendar_events",
+                    "stop_weekly_templates",
                 ]},
                 "owner_quote": {"type": "string"},
                 "reason": {"type": "string"},
@@ -41,7 +42,9 @@ Refuse an operation not requested, contrary to the request, or requiring an unre
 For a one-time event with no specified duration, the normal 60-minute default is allowed.
 Weekly templates and newer recurrence series are different. Weekly template matches may be manually
 created: allow deleting them only if the owner requested all matching future events, not just events
-provably produced by a template. For a series edit, check the exact series, effective date and every
+provably produced by a template. For a bulk deletion, lack of recorded recurrence does not prove that
+an event is manual: authorize it only if the owner explicitly accepts matching events of unknown origin.
+For a series edit, check the exact series, effective date and every
 changed field, including whether similar_series makes the target ambiguous. Do not infer authorization
 to change another similar series. If no effective date was specified, an edit may start today when
 neither affected occurrence has started, or tomorrow otherwise. Never authorize deleting past events unless explicitly requested.
@@ -224,6 +227,100 @@ def undo_delete(cur, data):
         cur.execute("""UPDATE calendar_recurrence_occurrence SET item_id = %s
                        WHERE recurrence_id = %s AND occurrence_date = %s""",
                     (item["id"], occurrence["recurrence_id"], occurrence["occurrence_date"]))
+
+
+def matching_events(cur, query, cutoff, offset=0, limit=501):
+    if not isinstance(query, str) or not 2 <= len(query.strip()) <= 100:
+        raise ToolError("search text must contain 2-100 characters")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ToolError("offset must be a nonnegative integer")
+    cur.execute("""
+        SELECT to_jsonb(ci) AS item, to_jsonb(cs) AS slot,
+               COALESCE(ci.start_time, cs.start_time + make_interval(mins => COALESCE(ci.start_minute, 0))) AS start,
+               ro.recurrence_id,
+               ARRAY(SELECT t.id FROM calendar_weekly_template t
+                     WHERE t.title = ci.title AND t.item_kind = ci.item_kind
+                       AND t.day_of_week = EXTRACT(ISODOW FROM COALESCE(ci.start_time,
+                           cs.start_time + make_interval(mins => COALESCE(ci.start_minute, 0))))::integer - 1
+                       AND t.start_hour = EXTRACT(HOUR FROM COALESCE(ci.start_time,
+                           cs.start_time + make_interval(mins => COALESCE(ci.start_minute, 0))))::integer
+                       AND t.start_minute = EXTRACT(MINUTE FROM COALESCE(ci.start_time,
+                           cs.start_time + make_interval(mins => COALESCE(ci.start_minute, 0))))::integer
+                       AND t.duration_minutes = COALESCE(ci.duration_minutes, 60)
+                     ORDER BY t.id) AS template_ids
+        FROM calendar_item ci
+        LEFT JOIN calendar_slot cs ON cs.id = ci.calendar_slot_id
+        LEFT JOIN calendar_recurrence_occurrence ro ON ro.item_id = ci.id
+        WHERE strpos(lower(ci.title), lower(%s)) > 0
+          AND COALESCE(ci.start_time, cs.start_time + make_interval(mins => COALESCE(ci.start_minute, 0))) > %s
+        ORDER BY ci.id LIMIT %s OFFSET %s
+    """, (query.strip(), cutoff, limit, offset))
+    return [{**row, "start": row["start"].isoformat()} for row in cur.fetchall()]
+
+
+def delete_matching_events(cur, query):
+    cutoff = local_now().replace(tzinfo=None)
+    cur.execute("SAVEPOINT matching_events_preview")
+    try:
+        rows = matching_events(cur, query, cutoff)
+    finally:
+        cur.execute("ROLLBACK TO SAVEPOINT matching_events_preview")
+        cur.execute("RELEASE SAVEPOINT matching_events_preview")
+    if len(rows) > 500:
+        raise ToolError("more than 500 matching events; narrow the search")
+    removed = [r for r in rows if r["recurrence_id"] is None and not r["template_ids"]]
+    if not removed:
+        raise ToolError("no eligible future events matched; series and possible template events are preserved")
+    verification = _verify("delete_matching_calendar_events", {"query": query},
+                           {"events_to_delete": removed, "events_preserved": [r for r in rows if r not in removed],
+                            "warning": "Events without a recorded series or matching known template may still "
+                                       "originate from a deleted template."})
+    calendar_recurrence.lock(cur)
+    cur.execute("""LOCK TABLE calendar_item, calendar_slot, calendar_weekly_template,
+                   calendar_recurrence_occurrence IN SHARE ROW EXCLUSIVE MODE""")
+    current = matching_events(cur, query, cutoff)
+    if current != rows:
+        raise ToolError("matching events or their recurrence changed during verification; no change was made")
+    now = local_now().replace(tzinfo=None)
+    if any(datetime.fromisoformat(r["start"]) <= now for r in removed):
+        raise ToolError("an event is no longer in the future; no change was made")
+    ids = [r["item"]["id"] for r in removed]
+    cur.execute("DELETE FROM calendar_item WHERE id = ANY(%s)", (ids,))
+    action_id = log_brain_action(cur, "delete_matching_calendar_events",
+                                 f"Deleted {len(ids)} matching future calendar events",
+                                 {"type": "calendar_delete_batch",
+                                  "events": [{"item": r["item"], "slot": r["slot"]} for r in removed]},
+                                 "calendar")
+    _mark_verified(cur, action_id, verification)
+    return {"ok": True, "action_id": action_id, "events_removed": ids,
+            "events_preserved": [r["item"]["id"] for r in rows if r not in removed],
+            "note": "Past events, recorded series and events matching known weekly templates were preserved."}
+
+
+def undo_delete_batch(cur, data):
+    from agent.errors import Conflict
+
+    calendar_recurrence.lock(cur)
+    cur.execute("LOCK TABLE calendar_item, calendar_slot IN SHARE ROW EXCLUSIVE MODE")
+    for event in data["events"]:
+        item = event["item"]
+        cur.execute("""SELECT 1 FROM calendar_item WHERE id = %s OR
+                       (title = %s AND item_kind = %s AND duration_minutes IS NOT DISTINCT FROM %s
+                        AND start_time IS NOT DISTINCT FROM %s AND end_time IS NOT DISTINCT FROM %s
+                        AND calendar_slot_id IS NOT DISTINCT FROM %s AND start_minute IS NOT DISTINCT FROM %s)""",
+                    (item["id"], item["title"], item["item_kind"], item["duration_minutes"],
+                     item["start_time"], item["end_time"], item["calendar_slot_id"], item["start_minute"]))
+        if cur.fetchone():
+            raise Conflict("An original or matching event already exists; restore the events manually")
+        if item["calendar_slot_id"] is not None:
+            cur.execute("SELECT to_jsonb(cs) AS slot FROM calendar_slot cs WHERE id = %s",
+                        (item["calendar_slot_id"],))
+            slot = cur.fetchone()
+            if not slot or slot["slot"] != event["slot"]:
+                raise Conflict("An original calendar slot changed or no longer exists; restore the events manually")
+    for event in data["events"]:
+        cur.execute("INSERT INTO calendar_item SELECT (jsonb_populate_record(NULL::calendar_item, %s::jsonb)).*",
+                    (json.dumps(event["item"]),))
 
 
 def _template_snapshot(cur, ids, cutoff, lock=False):

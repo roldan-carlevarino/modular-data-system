@@ -443,6 +443,11 @@ def t_delete_calendar_event(cur, item_id):
     return delete_event(cur, item_id)
 
 
+def t_delete_matching_calendar_events(cur, query):
+    from agent.calendar_changes import delete_matching_events
+    return delete_matching_events(cur, query)
+
+
 def t_stop_weekly_templates(cur, template_ids, exclude_item_ids=None):
     from agent.calendar_changes import stop_templates
     return stop_templates(cur, template_ids, exclude_item_ids)

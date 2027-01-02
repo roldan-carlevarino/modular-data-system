@@ -1,6 +1,7 @@
 """Read-only tools: what the model can look at across the dashboard.
 Modules whose tables are missing return {"unavailable": ...} instead of failing the session.
 """
+import json
 from datetime import datetime, timedelta, timezone
 
 import intel_cards
@@ -141,6 +142,23 @@ def t_calendar_templates(cur):
         SELECT id, day_of_week, start_hour, start_minute, duration_minutes, title, item_kind, active
         FROM calendar_weekly_template ORDER BY day_of_week, start_hour, start_minute, id
     """)
+
+
+def t_find_calendar_events(cur, query, offset=0):
+    from agent.calendar_changes import matching_events
+
+    rows = matching_events(cur, query, local_now().replace(tzinfo=None), offset=offset, limit=51)
+    events = []
+    for r in rows[:50]:
+        title = r["item"]["title"]
+        event = {"id": r["item"]["id"], "title": title[:100], "title_truncated": len(title) > 100,
+                 "start": r["start"], "minutes": r["item"]["duration_minutes"], "recurrence_id": r["recurrence_id"],
+                 "matching_template_ids": r["template_ids"][:10], "matching_template_count": len(r["template_ids"])}
+        if len(json.dumps(events + [event], ensure_ascii=False)) > 5000:
+            break
+        events.append(event)
+    return {"events": events, "next_offset": offset + len(events) if len(rows) > len(events) else None,
+            "note": "No recorded match does not prove an event was manually created."}
 
 
 def t_calendar_series(cur, query=None, include_inactive=False, offset=0):

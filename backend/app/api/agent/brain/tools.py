@@ -34,6 +34,10 @@ _CATALOGUE = {
                     {"kind": S, "limit": I}, []),
     "review_stats": ("read", r.t_review_stats, "Spaced-repetition state: due cards, retention, weakest concepts.", {}, []),
     "schedule": ("read", r.t_schedule, "Calendar events and today's tasks for the next days.", {"days": I}, []),
+    "find_calendar_events": ("read", r.t_find_calendar_events, "Search all future calendar events by title substring "
+                             "without generating occurrences. Use next_offset for more pages. Matching template IDs "
+                             "are ambiguous, and no match does not prove an event is manual.",
+                             {"query": S, "offset": I}, ["query"]),
     "calendar_templates": ("read", r.t_calendar_templates, "List weekly calendar templates, including inactive ones. "
                            "Monday=0; these are distinct from recurring series.", {}, []),
     "calendar_series": ("read", r.t_calendar_series, "List recurring calendar series and their edits. "
@@ -129,6 +133,14 @@ _CATALOGUE = {
     "delete_calendar_event": ("act", w.t_delete_calendar_event, "Delete exactly one event or one occurrence when "
                               "the owner requests it. This does not stop its series or weekly template.",
                               {"item_id": I}, ["item_id"]),
+    "delete_matching_calendar_events": ("act", w.t_delete_matching_calendar_events, "Delete all future events whose "
+                                        "title contains query, only when requested. Recorded series and matches to "
+                                        "known weekly templates are preserved, including inactive templates. "
+                                        "Other events may still be recurring with unknown provenance: require explicit "
+                                        "owner authorization to delete matches of unknown origin. "
+                                        "Inspect find_calendar_events first; report preserved ambiguous events. "
+                                        "Refuses more than 500 matching events.",
+                                        {"query": S}, ["query"]),
     "stop_weekly_templates": ("act", w.t_stop_weekly_templates, "Stop weekly templates and remove matching future "
                               "events only if the owner requested this. Matches may include manually created events. "
                               "Use exclude_item_ids to preserve specific matches. Past events and newer recurring "
@@ -172,6 +184,7 @@ UI_TEXT = {
     "list_issues": ("Note issues", "Unfinished or thin notes, broken links, duplicates, fading concepts."),
     "review_stats": ("Review stats", "Due cards, retention and your weakest concepts."),
     "schedule": ("Calendar & tasks", "Your upcoming events and today's tasks."),
+    "find_calendar_events": ("Search calendar", "Find future events across the calendar without generating them."),
     "calendar_templates": ("Weekly templates", "Read recurring weekly calendar templates."),
     "calendar_series": ("Recurring series", "Read recurring calendar series and their latest edits."),
     "focus_stats": ("Focus time", "Pomodoro hours per project."),
@@ -200,6 +213,7 @@ UI_TEXT = {
     "edit_recurring_event": ("Edit recurring events", "Edit a requested calendar series after an independent intent check."),
     "reschedule_calendar_event": ("Reschedule events", "Move requested events after an independent intent check."),
     "delete_calendar_event": ("Delete events", "Delete a requested event after an independent intent check."),
+    "delete_matching_calendar_events": ("Delete matching events", "Delete requested future events, protecting known recurring events."),
     "stop_weekly_templates": ("Stop weekly templates", "Stop requested templates and remove matching future events."),
     "weekly_review": ("Weekly review", "A per-goal summary every week."),
     "remember": ("Remember", "Keep long-term notes about your preferences and plans."),

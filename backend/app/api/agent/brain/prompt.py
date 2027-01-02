@@ -146,6 +146,11 @@ FRAME_FOOTER = """
   Use calendar_templates to inspect old weekly templates. stop_weekly_templates disables them and removes
   matching future events; matches may include manual events. Ask if the owner has not clearly requested
   all matching events. Use the returned IDs to report exactly what changed.
+  For all future events matching a title, inspect find_calendar_events across every page and use
+  delete_matching_calendar_events only if its full title-substring scope is requested. It protects recorded
+  series and matches to known weekly templates, but unrecorded provenance can remain uncertain. Ask before
+  deleting events of unknown origin unless the owner explicitly authorized them. Report preserved events
+  and never claim that past events or unknown future occurrences were removed.
 - Use remember for durable learnings (his preferences, multi-day plans) and forget stale ones.
 - Tool errors are final for that call: adapt instead of retrying the same thing.
 - You have at most {max_steps} tool calls this session; only the tools you were given are allowed.

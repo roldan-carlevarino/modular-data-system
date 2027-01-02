@@ -46,6 +46,9 @@ def undo_action(cur, action_id):
     elif kind == "calendar_delete":
         from agent.calendar_changes import undo_delete
         undo_delete(cur, undo)
+    elif kind == "calendar_delete_batch":
+        from agent.calendar_changes import undo_delete_batch
+        undo_delete_batch(cur, undo)
     elif kind == "calendar_recurrence_edit":
         from agent.calendar_series import undo_edit
         undo_edit(cur, undo)

@@ -709,6 +709,104 @@ class VerifiedCalendarTests(AgentDBTestCase):
                                      WHERE recurrence_id = %s AND occurrence_date = %s""", series, future)[0][0], item)
         self.assertTrue(self.sql("SELECT active FROM calendar_recurrence WHERE id = %s", series)[0][0])
 
+    def test_batch_delete_protects_history_series_and_templates_and_undoes(self):
+        from agent.brain import read_tools
+
+        future = local_today() + timedelta(days=40)
+        past = future - timedelta(days=49)
+        title = "BatchExample Gym"
+        def item(day, hour):
+            return self.sql("""INSERT INTO calendar_item
+                (item_kind, title, duration_minutes, start_minute, start_time, end_time, featured)
+                VALUES ('note', %s, 60, 0, %s::date + make_interval(hours => %s),
+                        %s::date + make_interval(hours => %s + 1), FALSE) RETURNING id""",
+                            title, day, hour, day, hour)[0][0]
+        past_id, future_id, template_id, recurring_id = item(past, 9), item(future, 9), item(future, 6), item(future, 5)
+        self.sql("""INSERT INTO calendar_weekly_template
+            (day_of_week, start_hour, start_minute, duration_minutes, title, item_kind, active)
+            VALUES (%s, 6, 0, 60, %s, 'note', FALSE)""", future.weekday(), title)
+        series_id = self.sql("""INSERT INTO calendar_recurrence
+            (title, start_date, start_minute, duration_minutes, frequency, interval_count, weekdays)
+            VALUES (%s, %s, 300, 60, 'daily', 1, '{}') RETURNING id""", title, future)[0][0]
+        self.sql("""INSERT INTO calendar_recurrence_occurrence (recurrence_id, occurrence_date, item_id)
+                    VALUES (%s, %s, %s)""", series_id, future, recurring_id)
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        found = read_tools.t_find_calendar_events(cur, "BatchExample")
+        self.assertEqual({e["id"] for e in found["events"]}, {future_id, template_id, recurring_id})
+        result = self.run_tool("delete_matching_calendar_events",
+                               "Borra todos los eventos futuros BatchExample sin serie ni plantilla, incluso si su origen es desconocido",
+                               query="BatchExample")
+        self.assertEqual(result["events_removed"], [future_id])
+        self.assertEqual(set(result["events_preserved"]), {template_id, recurring_id})
+        self.assertEqual({r[0] for r in self.sql("SELECT id FROM calendar_item WHERE id = ANY(%s)",
+                                                [past_id, future_id, template_id, recurring_id])},
+                         {past_id, template_id, recurring_id})
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"))
+        self.assertTrue(self.sql("SELECT id FROM calendar_item WHERE id = %s", future_id))
+
+    def test_batch_delete_rejects_concurrent_changes(self):
+        import psycopg2
+
+        future = local_today() + timedelta(days=60)
+        item = self.sql("""INSERT INTO calendar_item (item_kind, title, start_time, duration_minutes)
+                           VALUES ('note', 'BatchConcurrency', %s::date + time '08:00', 60) RETURNING id""",
+                        future)[0][0]
+        def concurrent_edit(*args):
+            conn = psycopg2.connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE calendar_item SET title = 'Changed' WHERE id = %s", (item,))
+                conn.commit()
+            finally:
+                conn.close()
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        with patch("agent.calendar_changes._verify", side_effect=concurrent_edit):
+            with self.assertRaises(ToolError):
+                brain_session.execute_tool(cur, "delete_matching_calendar_events",
+                                           {"query": "BatchConcurrency"}, {"writes": 0})
+        self.db.rollback()
+        self.assertEqual(self.sql("SELECT title FROM calendar_item WHERE id = %s", item)[0][0], "Changed")
+
+    def test_batch_delete_slot_event_refuses_undo_after_slot_change(self):
+        future = local_today() + timedelta(days=80)
+        slot = self.sql("""INSERT INTO calendar_slot (start_time, end_time)
+                           VALUES (%s::date + time '08:00', %s::date + time '09:00') RETURNING id""",
+                        future, future)[0][0]
+        item = self.sql("""INSERT INTO calendar_item
+                           (calendar_slot_id, item_kind, title, start_minute, duration_minutes)
+                           VALUES (%s, 'note', 'BatchSlot', 15, 30) RETURNING id""", slot)[0][0]
+        result = self.run_tool("delete_matching_calendar_events",
+                               "Borra los eventos futuros BatchSlot incluyendo los de origen desconocido",
+                               query="BatchSlot")
+        self.assertEqual(result["events_removed"], [item])
+        self.sql("UPDATE calendar_slot SET start_time = start_time + interval '1 hour' WHERE id = %s", slot)
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"), code=409)
+        self.assertFalse(self.sql("SELECT id FROM calendar_item WHERE id = %s", item))
+
+    def test_batch_search_paginates_and_delete_rejects_large_selection(self):
+        from agent.brain import read_tools
+
+        self.sql("""INSERT INTO calendar_item (item_kind, title, start_time, duration_minutes)
+                    SELECT 'note', 'BatchLimit', NOW() + interval '90 days', 60 FROM generate_series(1, 501)""")
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        first = read_tools.t_find_calendar_events(cur, "BatchLimit")
+        second = read_tools.t_find_calendar_events(cur, "BatchLimit", offset=first["next_offset"])
+        self.assertGreater(len(first["events"]), 0)
+        self.assertLessEqual(len(json.dumps(first, ensure_ascii=False)), 6000)
+        self.assertGreater(len(second["events"]), 0)
+        self.assertTrue(set(e["id"] for e in first["events"]).isdisjoint(e["id"] for e in second["events"]))
+        with self.assertRaises(ToolError):
+            self.run_tool("delete_matching_calendar_events", "Borra los eventos futuros BatchLimit",
+                          query="BatchLimit")
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM calendar_item WHERE title = 'BatchLimit'")[0][0], 501)
+        self.sql("""INSERT INTO calendar_item (item_kind, title, start_time, duration_minutes)
+                    SELECT 'note', 'BatchLong' || repeat(chr(9), 200),
+                           NOW() + interval '90 days', 60 FROM generate_series(1, 50)""")
+        long_page = read_tools.t_find_calendar_events(cur, "BatchLong")
+        self.assertTrue(long_page["events"][0]["title_truncated"])
+        self.assertIsNotNone(long_page["next_offset"])
+        self.assertLessEqual(len(json.dumps(long_page, ensure_ascii=False)), 6000)
+
     def test_stop_weekly_templates_keeps_past_manual_exclusions_and_new_series(self):
         future = local_today() + timedelta(days=7)
         past = future - timedelta(days=14)

@@ -914,6 +914,18 @@ def _claim_job(cur, worker_id):
         ORDER BY id
     """, (job["block_id"],))
     cards = cur.fetchall()
+    cur.execute("""
+        SELECT k.prompt_md, k.answer_md
+        FROM knowledge_blocks current_block
+        JOIN knowledge_blocks related_block ON related_block.concept_id = current_block.concept_id
+                                             AND related_block.id <> current_block.id
+        JOIN knowledge_card k ON k.block_id = related_block.id
+        WHERE current_block.id = %s AND k.status = 'active'
+        ORDER BY ABS(COALESCE(related_block.position, 0) - COALESCE(current_block.position, 0)),
+                 related_block.id, k.id
+        LIMIT 15
+    """, (job["block_id"],))
+    related_cards = cur.fetchall()
     content = intel_cards.render_cloze(intel_cards.strip_notes(block["content"] or ""))
     cur.execute("UPDATE knowledge_card_job SET content_hash = %s WHERE id = %s",
                 (source_hash(block["content"]), job["id"]))
@@ -928,6 +940,7 @@ def _claim_job(cur, worker_id):
                           if c["source"] == "llm" and c["status"] != "leech"][:MAX_LLM_CARDS],
         "failed_cards": [c["prompt_md"] for c in cards if c["source"] == "llm" and c["status"] == "leech"][:10],
         "existing_prompts": [c["prompt_md"] for c in cards if c["source"] != "llm"][:20],
+        "related_cards": [{"question": c["prompt_md"], "answer": c["answer_md"]} for c in related_cards],
         "max_cards": max(2, min(MAX_LLM_CARDS, len(content) // 350 + 2)),
     }
     out["system_prompt"] = intel_cards.CARDS_SYSTEM_PROMPT
@@ -947,6 +960,22 @@ def _store_result(cur, job_id, raw_cards):
         raise HTTPException(409, "Job is not in progress")
     block_id, gen_hash = (row["block_id"], row["content_hash"]) if isinstance(row, dict) else row
     cards = clean_llm_cards(raw_cards)
+    cur.execute("""
+        SELECT c.id FROM knowledge_concepts c JOIN knowledge_blocks b ON b.concept_id = c.id
+        WHERE b.id = %s FOR UPDATE OF c
+    """, (block_id,))
+    cur.execute("""
+        SELECT k.block_id, k.card_key, k.prompt_md, k.answer_md
+        FROM knowledge_card k JOIN knowledge_blocks b ON b.id = k.block_id
+        JOIN knowledge_blocks current_block ON current_block.concept_id = b.concept_id
+        WHERE current_block.id = %s AND (k.block_id = %s OR k.status = 'active')
+    """, (block_id, block_id))
+    related = cur.fetchall()
+    existing_keys = {c["card_key"] for c in related if c["block_id"] == block_id}
+    other_content = {intel_cards.card_content_key(c["prompt_md"], c["answer_md"])
+                     for c in related if c["block_id"] != block_id}
+    cards = [c for c in cards if c["key"] in existing_keys
+             or intel_cards.card_content_key(c["question"], c["answer"]) not in other_content]
     created = kept = retired = 0
     for c in cards:
         cur.execute("""

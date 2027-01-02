@@ -143,6 +143,88 @@ class ReviewApiIntegrationTests(unittest.TestCase):
         return res.json()
 
     @patch.dict(os.environ, {"OPENAI_API_KEY": ""})
+    def test_related_cards_are_shown_and_identical_new_cards_are_not_added(self):
+        import psycopg2
+        from psycopg2.extras import RealDictCursor
+
+        conn = psycopg2.connect()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("INSERT INTO knowledge_concepts (name) VALUES ('Related'), ('Unrelated') RETURNING id")
+        concept, other_concept = [row["id"] for row in cur.fetchall()]
+        blocks = []
+        for cid in (concept, concept, concept, other_concept):
+            cur.execute("""INSERT INTO knowledge_blocks (concept_id, content, position)
+                           VALUES (%s, 'A study note', %s) RETURNING id""", (cid, len(blocks)))
+            blocks.append(cur.fetchone()["id"])
+        first, second, third, unrelated = blocks
+        cur.execute("""INSERT INTO knowledge_card (block_id, card_key, kind, source, status, prompt_md, answer_md)
+                       VALUES (%s, 'first', 'qa', 'llm', 'active', 'What is it?', 'An answer'),
+                              (%s, 'suspended', 'qa', 'llm', 'suspended', 'Suspended question', 'Hidden'),
+                              (%s, 'other', 'qa', 'llm', 'active', 'Other concept question', 'Other answer'),
+                              (%s, %s, 'qa', 'llm', 'active', 'What is it?', 'An answer')""",
+                    (first, first, unrelated, second, intel_cards.llm_card_key("What is it?")))
+        for bid in (second, third):
+            cur.execute("""INSERT INTO knowledge_card_job (block_id, status, not_before, priority)
+                           VALUES (%s, 'pending', NOW(), 10)""", (bid,))
+        first_job = intel_review._claim_job(cur, "test")
+        second_job = intel_review._claim_job(cur, "test")
+        self.assertEqual(first_job["block_id"], second)
+        self.assertEqual(first_job["related_cards"], [{"question": "What is it?", "answer": "An answer"}])
+        self.assertIn("Q: What is it?\n  A: An answer", first_job["prompt"])
+        result = intel_review._store_result(cur, first_job["id"], [
+            {"question": "What is it?", "answer": "An answer"},
+            {"question": "A different fact?", "answer": "A different answer"},
+        ])
+        self.assertEqual((result["created"], result["kept"], result["retired"]), (1, 1, 0))
+        result = intel_review._store_result(cur, second_job["id"], [
+            {"question": "  A DIFFERENT FACT? ", "answer": " a different   answer "},
+            {"question": "What is it?", "answer": "A distinct answer"},
+        ])
+        self.assertEqual((result["created"], result["kept"]), (1, 0))
+        cur.execute("SELECT prompt_md, answer_md FROM knowledge_card WHERE block_id = %s", (third,))
+        self.assertEqual([dict(row) for row in cur.fetchall()],
+                         [{"prompt_md": "What is it?", "answer_md": "A distinct answer"}])
+        conn.rollback()
+        conn.close()
+
+    def test_concurrent_generations_do_not_create_identical_cards(self):
+        import psycopg2
+        from concurrent.futures import ThreadPoolExecutor
+        from psycopg2.extras import RealDictCursor
+
+        conn = psycopg2.connect()
+        cur = conn.cursor()
+        cur.execute("INSERT INTO knowledge_concepts (name) VALUES ('Concurrent') RETURNING id")
+        concept = cur.fetchone()[0]
+        jobs = []
+        for _ in range(2):
+            cur.execute("INSERT INTO knowledge_blocks (concept_id, content) VALUES (%s, 'note') RETURNING id",
+                        (concept,))
+            block = cur.fetchone()[0]
+            cur.execute("""INSERT INTO knowledge_card_job (block_id, status)
+                           VALUES (%s, 'in_progress') RETURNING id""", (block,))
+            jobs.append(cur.fetchone()[0])
+        conn.commit()
+        def finish(job_id):
+            db = psycopg2.connect()
+            try:
+                result = intel_review._store_result(db.cursor(cursor_factory=RealDictCursor), job_id,
+                                                     [{"question": "Same question?", "answer": "Same answer"}])
+                db.commit()
+                return result["created"]
+            finally:
+                db.close()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sum(pool.map(finish, jobs)), 1)
+        cur.execute("""SELECT count(*) FROM knowledge_card k JOIN knowledge_blocks b ON b.id = k.block_id
+                       WHERE b.concept_id = %s""", (concept,))
+        self.assertEqual(cur.fetchone()[0], 1)
+        cur.execute("DELETE FROM knowledge_blocks WHERE concept_id = %s", (concept,))
+        cur.execute("DELETE FROM knowledge_concepts WHERE id = %s", (concept,))
+        conn.commit()
+        conn.close()
+
+    @patch.dict(os.environ, {"OPENAI_API_KEY": ""})
     def test_full_review_flow(self):
         c = self.c
         root = self.ok(c.post("/knowledge/concepts/new", json={"name": "Estadística"}))["id"]

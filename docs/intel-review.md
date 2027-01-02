@@ -22,6 +22,10 @@ You don't create cards. For **every Intel block** the LLM writes and maintains a
 - **Keeping history:** the LLM receives the block's current AI cards and returns the complete set;
   questions it copies verbatim keep their review history (only the answer is refreshed), the ones
   it drops become `retired`. An empty answer never wipes existing cards.
+- **Reducing repetition:** generation also sees up to 15 active cards from nearby blocks in the same
+  concept, with their answers, and is asked to avoid testing the same fact repeatedly. The model may
+  still miss paraphrased duplicates. Identical new Q/A pairs are also rejected across the concept;
+  existing cards are not automatically deleted or regenerated.
 - **Leeches:** a card forgotten 6 times is suspended and its block is sent back to the LLM right
   away (priority) with that question marked as failed, to be replaced by simpler cards.
 - **Existing blocks:** on startup every block without AI cards is queued (`backfill_jobs`).

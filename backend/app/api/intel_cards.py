@@ -230,6 +230,10 @@ def llm_card_key(question):
     return "llm-" + hashlib.sha1(norm.encode("utf-8")).hexdigest()[:12]
 
 
+def card_content_key(question, answer):
+    return tuple(re.sub(r"\s+", " ", text or "").strip().casefold() for text in (question, answer))
+
+
 # Prompt shared by the local worker (Ollama) and the OpenAI fallback.
 CARDS_SYSTEM_PROMPT = (
     "You maintain the spaced-repetition flashcards for one study note. "
@@ -253,6 +257,10 @@ CARDS_SYSTEM_PROMPT = (
     "- FAILED CARDS are questions the learner keeps forgetting: do not repeat "
     "them; replace each with 1-2 simpler, more concrete cards.\n"
     "- Do not duplicate the OTHER CARDS (written by the learner).\n"
+    "- RELATED CARDS come from other blocks of the same concept. Avoid creating "
+    "another card that tests the same fact, even if the question is phrased differently. "
+    "Keep cards that test a genuinely different aspect or require a distinct answer. "
+    "Preserve useful current cards and their exact questions when possible.\n"
     "- Notes with nothing worth memorising (e.g. only a chart) get an empty list.\n"
     "- Output ONLY the JSON object."
 )
@@ -266,6 +274,8 @@ def build_cards_prompt(job):
                       lambda c: f"- Q: {c['question'][:300]}\n  A: {c['answer'][:300]}")
     failed = bullets(job.get("failed_cards") or [], lambda q: f"- {q[:300]}")
     other = bullets(job.get("existing_prompts") or [], lambda q: f"- {q[:200]}")
+    related = bullets(job.get("related_cards") or [],
+                      lambda c: f"- Q: {c['question'][:150]}\n  A: {c['answer'][:150]}")
     content = (job.get("content") or "")[:6000]
     return (
         f"CONCEPT: {job.get('concept_name') or '(unknown)'}\n"
@@ -274,5 +284,6 @@ def build_cards_prompt(job):
         f"CURRENT CARDS (keep valid ones with the exact same question):\n{current}\n\n"
         f"FAILED CARDS (rewrite, do not repeat):\n{failed}\n\n"
         f"OTHER CARDS (do not duplicate):\n{other}\n\n"
+        f"RELATED CARDS FROM OTHER BLOCKS (avoid redundant facts):\n{related}\n\n"
         f"Return at most {job.get('max_cards') or 8} cards in JSON."
     )

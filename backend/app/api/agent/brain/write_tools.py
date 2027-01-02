@@ -423,6 +423,16 @@ def t_create_recurring_event(cur, title, start_date, start, duration_minutes, fr
                            "weekdays": weekdays, "end_date": end_date})
 
 
+def t_edit_recurring_event(cur, recurrence_id, title=None, start=None, duration_minutes=None, frequency=None,
+                           interval=None, weekdays=None, end_date=None, repeat_forever=None, effective_date=None):
+    from agent.calendar_changes import execute_action
+    return execute_action(cur, "edit_recurring_event",
+                          {"recurrence_id": recurrence_id, "title": title, "start": start,
+                           "duration_minutes": duration_minutes, "frequency": frequency, "interval": interval,
+                           "weekdays": weekdays, "end_date": end_date, "repeat_forever": repeat_forever,
+                           "effective_date": effective_date})
+
+
 def t_reschedule_calendar_event(cur, item_id, date, start):
     from agent.calendar_changes import execute_action
     return execute_action(cur, "reschedule_calendar_event", {"item_id": item_id, "date": date, "start": start})

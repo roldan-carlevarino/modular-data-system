@@ -42,7 +42,7 @@ loop — up to `AGENT_MAX_STEPS` (20) tool calls — until it calls `finish`:
 | `search_notes`, `read_concept`, `read_block`, `concept_tree` | `patch_block` — **proposes** an exact small edit (find/replace once, can't remove > 20 %) |
 | `list_issues` (detector findings) | `request_writing` — complete / rewrite (→ **proposal**) / create (direct), written by the Mac with the model's instructions |
 | `review_stats` (due, retention, weakest concepts) | `create_concept`; `move_concept` (→ **proposal**) |
-| `schedule` (calendar + tasks), `calendar_templates`, `focus_stats` (pomodoro per project), `projects` | `create_reminder` (max 5 open), `create_task`, calendar actions |
+| `schedule` (calendar + tasks), `calendar_templates`, `calendar_series`, `focus_stats` (pomodoro per project), `projects` | `create_reminder` (max 5 open), `create_task`, calendar actions |
 | `library` (search/status), `read_library_item` (summary, your notes, highlights) | `link_concept_project` (metadata only) |
 | `search_sources` (Knowledge Engine chunks, to ground what it writes) | `remember` / `forget` (its long-term memory, max 40 entries) |
 | `welfare_today`, `health` (gym, water, weight, sleep/stress, menu) | `log_water`, `reply` (chat) |
@@ -82,7 +82,16 @@ tool calls per session, and the daily AI spending limit remains in effect. The f
   (such as February 31 or February 29 in a non-leap year) are skipped. Occurrences are generated
   when calendar or schedule views request their dates; deleting or moving one affects only that
   occurrence. Undoing the original series removes its generated occurrences unless one was edited,
-  in which case undo is refused. There is currently no separate interface to edit an entire series.
+  in which case undo is refused. Weekly templates and these series are separate mechanisms.
+- In chat, the agent can inspect series IDs and edit a series' title, start time, duration, frequency,
+  interval, weekdays and end date after an independent intent check. The original start date remains the
+  anchor for recurrence calculations, including monthly/yearly dates and multiweek intervals. Each edit
+  takes effect from the requested future date, or from today if neither the old nor new occurrence has
+  started; otherwise it begins tomorrow. Past versions are retained, and individually edited or deleted
+  occurrences are preserved. Future unchanged occurrences outside the new pattern are removed.
+- Series edits are audited and undoable. Undo keeps past occurrences intact and restores future ones;
+  it refuses if a subsequently edited series or affected occurrence cannot be restored safely. The
+  agent reports preserved exceptions and overlapping events found in the initial 14-day window.
 - At creation, conflicts are checked only for occurrences starting within the first 14 days. The
   result identifies the last checked date; it does not guarantee later dates are conflict-free.
   `/calendar/upcoming` accepts at most 3660 days to bound materialization.

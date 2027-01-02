@@ -138,6 +138,9 @@ FRAME_FOOTER = """
   change either event; never imply that later dates were checked if they were not. Only reschedule an
   existing event after the owner explicitly asks you to move that event; say that moving one occurrence
   does not change the entire series.
+- Before changing a recurring series, use calendar_series and schedule to identify the exact series.
+  Edit only fields the owner requested. Similar series and weekly templates are distinct: ask when the
+  target is unclear. Never describe a generated occurrence as manual merely because it appears in schedule.
 - Calendar changes require a clear request from the owner in chat and an independent intent check.
   If a check fails or the scope is ambiguous, ask for clarification; never say a failed action succeeded.
   Use calendar_templates to inspect old weekly templates. stop_weekly_templates disables them and removes

@@ -3,7 +3,7 @@ import os
 import runpy
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -352,6 +352,287 @@ class VerifiedCalendarTests(AgentDBTestCase):
         except Exception:
             self.db.rollback()
             raise
+
+    def test_edit_series_preserves_history_and_exceptions(self):
+        from routers import calendar_recurrence
+
+        today = local_today()
+        start = today - timedelta(days=10)
+        first = today + timedelta(days=1)
+        series_id = self.sql("""INSERT INTO calendar_recurrence
+            (title, start_date, start_minute, duration_minutes, frequency, interval_count, weekdays)
+            VALUES ('Gym', %s, 300, 120, 'daily', 1, '{}') RETURNING id""", start)[0][0]
+        with self.db.cursor() as cur:
+            for day in (today - timedelta(days=1), first, first + timedelta(days=1), first + timedelta(days=2)):
+                calendar_recurrence.materialize_day(cur, day)
+        self.db.commit()
+        deleted_date = first + timedelta(days=1)
+        edited_date = first + timedelta(days=2)
+        deleted = self.sql("""SELECT item_id FROM calendar_recurrence_occurrence
+                               WHERE recurrence_id = %s AND occurrence_date = %s""", series_id, deleted_date)[0][0]
+        edited = self.sql("""SELECT item_id FROM calendar_recurrence_occurrence
+                              WHERE recurrence_id = %s AND occurrence_date = %s""", series_id, edited_date)[0][0]
+        self.sql("DELETE FROM calendar_item WHERE id = %s", deleted)
+        self.sql("UPDATE calendar_item SET title = 'Custom gym' WHERE id = %s", edited)
+        result = self.run_tool("edit_recurring_event", "Cambia la duración del gimnasio a 60 minutos",
+                               recurrence_id=series_id, duration_minutes=60, effective_date=first.isoformat())
+        self.assertEqual((result["updated_occurrences"], result["preserved_exceptions"]), (1, 2))
+        rows = self.sql("""SELECT ro.occurrence_date, ci.title, ci.duration_minutes
+                           FROM calendar_recurrence_occurrence ro
+                           LEFT JOIN calendar_item ci ON ci.id = ro.item_id
+                           WHERE ro.recurrence_id = %s ORDER BY ro.occurrence_date""", series_id)
+        self.assertEqual(rows, [(today - timedelta(days=1), "Gym", 120), (first, "Gym", 60),
+                                (deleted_date, None, None), (edited_date, "Custom gym", 120)])
+        with self.db.cursor() as cur:
+            calendar_recurrence.materialize_day(cur, today - timedelta(days=2))
+            calendar_recurrence.materialize_day(cur, deleted_date)
+            calendar_recurrence.materialize_day(cur, first + timedelta(days=30))
+        self.db.commit()
+        self.assertEqual(self.sql("""SELECT ci.duration_minutes FROM calendar_recurrence_occurrence ro
+                                      JOIN calendar_item ci ON ci.id = ro.item_id
+                                      WHERE ro.recurrence_id = %s AND ro.occurrence_date = %s""",
+                                  series_id, today - timedelta(days=2))[0][0], 120)
+        self.assertEqual(self.sql("""SELECT ci.duration_minutes FROM calendar_recurrence_occurrence ro
+                                      JOIN calendar_item ci ON ci.id = ro.item_id
+                                      WHERE ro.recurrence_id = %s AND ro.occurrence_date = %s""",
+                                  series_id, first + timedelta(days=30))[0][0], 60)
+        self.assertIsNone(self.sql("""SELECT item_id FROM calendar_recurrence_occurrence
+                                      WHERE recurrence_id = %s AND occurrence_date = %s""",
+                                  series_id, deleted_date)[0][0])
+
+    def test_edit_series_pattern_conflicts_and_undo(self):
+        from routers import calendar_recurrence
+
+        first = local_today() + timedelta(days=7)
+        second = first + timedelta(days=1)
+        series_id = self.sql("""INSERT INTO calendar_recurrence
+            (title, start_date, start_minute, duration_minutes, frequency, interval_count, weekdays)
+            VALUES ('Study', %s, 480, 60, 'daily', 1, '{}') RETURNING id""", first)[0][0]
+        with self.db.cursor() as cur:
+            calendar_recurrence.materialize_day(cur, first)
+            calendar_recurrence.materialize_day(cur, second)
+        self.db.commit()
+        original = self.sql("""SELECT ro.occurrence_date, ci.id, ci.start_time, ci.duration_minutes
+                               FROM calendar_recurrence_occurrence ro JOIN calendar_item ci ON ci.id = ro.item_id
+                               WHERE ro.recurrence_id = %s ORDER BY ro.occurrence_date""", series_id)
+        self.sql("""INSERT INTO calendar_item
+            (item_kind, title, duration_minutes, start_minute, start_time, end_time, featured)
+            VALUES ('note', 'Conflict', 60, 0, %s::date + time '09:00', %s::date + time '10:00', FALSE)""",
+                 first, first)
+        result = self.run_tool("edit_recurring_event", "Cambia Study a Study weekly, semanal a las 9 durante 90 minutos",
+                               recurrence_id=series_id, title="Study weekly", start="09:00", duration_minutes=90, frequency="weekly",
+                               weekdays=[first.weekday()], effective_date=first.isoformat())
+        self.assertEqual((result["updated_occurrences"], result["removed_occurrences"]), (1, 1))
+        self.assertTrue(any(c["title"] == "Conflict" for c in result["conflicts"]))
+        self.assertEqual(self.sql("""SELECT COUNT(*) FROM calendar_recurrence_occurrence
+                                      WHERE recurrence_id = %s""", series_id)[0][0], 1)
+        with self.db.cursor() as cur:
+            calendar_recurrence.materialize_day(cur, first + timedelta(days=7))
+        self.db.commit()
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"))
+        self.assertEqual(self.sql("""SELECT ro.occurrence_date, ci.id, ci.start_time, ci.duration_minutes
+                                      FROM calendar_recurrence_occurrence ro JOIN calendar_item ci ON ci.id = ro.item_id
+                                      WHERE ro.recurrence_id = %s AND ro.occurrence_date <= %s
+                                      ORDER BY ro.occurrence_date""", series_id, second), original)
+        self.assertEqual(self.sql("""SELECT ci.duration_minutes, EXTRACT(HOUR FROM ci.start_time)
+                                      FROM calendar_recurrence_occurrence ro JOIN calendar_item ci ON ci.id = ro.item_id
+                                      WHERE ro.recurrence_id = %s AND ro.occurrence_date = %s""",
+                                  series_id, first + timedelta(days=7)), [(60, 8)])
+        self.assertFalse(self.sql("SELECT id FROM calendar_recurrence_revision WHERE recurrence_id = %s", series_id))
+
+    def test_edit_preserves_exception_even_if_it_matches_fields_on_a_removed_weekday(self):
+        from routers import calendar_recurrence
+
+        first = local_today() + timedelta(days=8)
+        exception_day = first + timedelta(days=1)
+        series_id = self.sql("""INSERT INTO calendar_recurrence
+            (title, start_date, start_minute, duration_minutes, frequency, interval_count, weekdays)
+            VALUES ('Original series', %s, 480, 60, 'daily', 1, '{}') RETURNING id""", first)[0][0]
+        with self.db.cursor() as cur:
+            calendar_recurrence.materialize_day(cur, exception_day)
+        self.db.commit()
+        item_id = self.sql("SELECT item_id FROM calendar_recurrence_occurrence WHERE recurrence_id = %s",
+                           series_id)[0][0]
+        self.sql("UPDATE calendar_item SET title = 'Custom' WHERE id = %s", item_id)
+        self.run_tool("edit_recurring_event", "Haz semanal Original series y llámala Nuevo",
+                      recurrence_id=series_id, title="Nuevo", frequency="weekly", weekdays=[first.weekday()],
+                      effective_date=first.isoformat())
+        self.sql("UPDATE calendar_item SET title = 'Nuevo' WHERE id = %s", item_id)
+        result = self.run_tool("edit_recurring_event", "Cambia la duración de Nuevo a 90 minutos",
+                               recurrence_id=series_id, duration_minutes=90, effective_date=first.isoformat())
+        self.assertEqual(result["preserved_exceptions"], 1)
+        self.assertEqual(self.sql("SELECT title, duration_minutes FROM calendar_item WHERE id = %s", item_id),
+                         [("Nuevo", 60)])
+
+    def test_series_read_identifies_occurrences_and_latest_configuration(self):
+        from agent.brain import read_tools
+        from routers import calendar_recurrence
+
+        first = local_today() + timedelta(days=3)
+        series_id = self.sql("""INSERT INTO calendar_recurrence
+            (title, start_date, start_minute, duration_minutes, frequency, interval_count, weekdays)
+            VALUES ('Specific reading series', %s, 720, 120, 'daily', 1, '{}') RETURNING id""", first)[0][0]
+        with self.db.cursor() as cur:
+            calendar_recurrence.materialize_day(cur, first)
+        self.db.commit()
+        self.run_tool("edit_recurring_event", "Cambia Specific reading series a 60 minutos",
+                      recurrence_id=series_id, duration_minutes=60, effective_date=first.isoformat())
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        rows = read_tools.t_calendar_series(cur, query="Specific reading")
+        series = next(row for row in rows["series"] if row["id"] == series_id)
+        self.assertEqual(series["latest_edit"]["duration_minutes"], 60)
+        self.assertIsNone(series["current_edit"])
+        with patch("agent.brain.read_tools.local_today", return_value=first):
+            current = read_tools.t_calendar_series(cur, query="Specific reading")["series"][0]
+        self.assertEqual(current["current_edit"]["duration_minutes"], 60)
+        schedule = read_tools.t_schedule(cur, days=4)
+        event = next(event for event in schedule["events"] if event["title"] == "Specific reading series")
+        self.assertEqual(event["recurrence_id"], series_id)
+        self.db.rollback()
+
+    def test_series_verifier_receives_bounded_occurrence_sample(self):
+        from routers import calendar_recurrence
+
+        first = local_today() + timedelta(days=3)
+        series_id = self.sql("""INSERT INTO calendar_recurrence
+            (title, start_date, start_minute, duration_minutes, frequency, interval_count, weekdays)
+            VALUES ('Many occurrences', %s, 480, 120, 'daily', 1, '{}') RETURNING id""", first)[0][0]
+        similar_id = self.sql("""INSERT INTO calendar_recurrence
+            (title, start_date, start_minute, duration_minutes, frequency, interval_count, weekdays)
+            VALUES ('Many occurrences alternative', %s, 600, 60, 'daily', 1, '{}') RETURNING id""", first)[0][0]
+        with self.db.cursor() as cur:
+            calendar_recurrence.materialize_range(cur, first, first + timedelta(days=15))
+        self.db.commit()
+        request = "Cambia a una hora Many occurrences"
+        observed = []
+        def verify(messages, tools, **kwargs):
+            payload = json.loads(messages[-1]["content"])
+            observed.append(payload["calendar_data"])
+            return {"tool_calls": [{"name": "calendar_intent_decision", "arguments": json.dumps(
+                {"allowed": True, "operation": "edit_recurring_event", "owner_quote": request, "reason": ""})}]}
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        with patch.dict(ctx, {"trigger": "chat", "owner_messages": [request]}, clear=True), \
+                patch.object(brain_llm, "complete", side_effect=verify):
+            brain_session.execute_tool(cur, "edit_recurring_event", {
+                "recurrence_id": series_id, "duration_minutes": 60, "effective_date": first.isoformat()},
+                {"writes": 0})
+        self.db.commit()
+        self.assertEqual(observed[0]["before"]["occurrence_count"], 16)
+        self.assertEqual(len(observed[0]["before"]["occurrence_sample"]), 12)
+        self.assertEqual(observed[0]["before"]["occurrences_omitted"], 4)
+        self.assertEqual(observed[0]["before"]["version_at_effective_date"]["duration_minutes"], 120)
+        self.assertIn(similar_id, [row["id"] for row in observed[0]["preview"]["similar_series"]])
+
+    def test_series_edit_invalid_input_makes_no_changes(self):
+        first = local_today() + timedelta(days=10)
+        series_id = self.sql("""INSERT INTO calendar_recurrence
+            (title, start_date, start_minute, duration_minutes, frequency, interval_count, weekdays)
+            VALUES ('Validated', %s, 480, 60, 'daily', 1, '{}') RETURNING id""", first)[0][0]
+        cases = [
+            {"duration_minutes": 0}, {"duration_minutes": True}, {"start": "25:00"}, {"frequency": "weekly"},
+            {"frequency": "daily", "weekdays": [1]}, {"end_date": "bad-date"},
+            {"end_date": (first - timedelta(days=1)).isoformat()},
+            {"end_date": first.isoformat(), "repeat_forever": True}, {"repeat_forever": False},
+            {"effective_date": (local_today() - timedelta(days=1)).isoformat(), "duration_minutes": 90},
+        ]
+        for kwargs in cases:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ToolError):
+                self.run_tool("edit_recurring_event", "Edita la serie Validated",
+                              recurrence_id=series_id, **kwargs)
+        self.assertFalse(self.sql("SELECT id FROM calendar_recurrence_revision WHERE recurrence_id = %s", series_id))
+
+    def test_undo_edit_after_occurrences_started_preserves_history(self):
+        from routers import calendar_recurrence
+
+        first = local_today() + timedelta(days=4)
+        series_id = self.sql("""INSERT INTO calendar_recurrence
+            (title, start_date, start_minute, duration_minutes, frequency, interval_count, weekdays)
+            VALUES ('Daily study', %s, 480, 120, 'daily', 1, '{}') RETURNING id""", first)[0][0]
+        with self.db.cursor() as cur:
+            calendar_recurrence.materialize_day(cur, first)
+            calendar_recurrence.materialize_day(cur, first + timedelta(days=5))
+        self.db.commit()
+        result = self.run_tool("edit_recurring_event", "Cambia a una hora la serie diaria de estudio",
+                               recurrence_id=series_id, duration_minutes=60, effective_date=first.isoformat())
+        with patch("agent.calendar_series.local_now", return_value=datetime.combine(first + timedelta(days=2),
+                                                                                   time(hour=12))):
+            self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"))
+        with self.db.cursor() as cur:
+            calendar_recurrence.materialize_day(cur, first + timedelta(days=1))
+            calendar_recurrence.materialize_day(cur, first + timedelta(days=6))
+        self.db.commit()
+        self.assertEqual(self.sql("""SELECT ro.occurrence_date, ci.duration_minutes
+                                      FROM calendar_recurrence_occurrence ro JOIN calendar_item ci ON ci.id = ro.item_id
+                                      WHERE ro.recurrence_id = %s ORDER BY ro.occurrence_date""", series_id),
+                         [(first, 60), (first + timedelta(days=1), 60),
+                          (first + timedelta(days=5), 120), (first + timedelta(days=6), 120)])
+
+    def test_edit_series_refuses_concurrent_changes_and_undo_preserves_later_edits(self):
+        import psycopg2
+
+        first = local_today() + timedelta(days=5)
+        series_id = self.sql("""INSERT INTO calendar_recurrence
+            (title, start_date, start_minute, duration_minutes, frequency, interval_count, weekdays)
+            VALUES ('Concurrent study', %s, 480, 120, 'daily', 1, '{}') RETURNING id""", first)[0][0]
+        from routers import calendar_recurrence
+        with self.db.cursor() as cur:
+            calendar_recurrence.materialize_day(cur, first)
+        self.db.commit()
+        item_id = self.sql("""SELECT item_id FROM calendar_recurrence_occurrence WHERE recurrence_id = %s""",
+                           series_id)[0][0]
+        def concurrent_edit(*args):
+            conn = psycopg2.connect()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE calendar_item SET title = 'Edited concurrently' WHERE id = %s", (item_id,))
+                conn.commit()
+            finally:
+                conn.close()
+            return {"reason": "test"}
+        cur = self.db.cursor(cursor_factory=RealDictCursor)
+        with patch("agent.calendar_changes._verify", side_effect=concurrent_edit):
+            with self.assertRaises(ToolError):
+                brain_session.execute_tool(cur, "edit_recurring_event", {
+                    "recurrence_id": series_id, "duration_minutes": 60, "effective_date": first.isoformat()},
+                    {"writes": 0})
+        self.db.rollback()
+        self.assertFalse(self.sql("SELECT id FROM calendar_recurrence_revision WHERE recurrence_id = %s", series_id))
+        self.assertEqual(self.sql("SELECT title FROM calendar_item WHERE id = %s", item_id)[0][0], "Edited concurrently")
+        self.sql("UPDATE calendar_item SET title = 'Concurrent study' WHERE id = %s", item_id)
+        result = self.run_tool("edit_recurring_event", "Cambia la duración de la serie de estudio a una hora",
+                               recurrence_id=series_id, duration_minutes=60, effective_date=first.isoformat())
+        self.sql("UPDATE calendar_item SET title = 'Edited afterwards' WHERE id = %s", item_id)
+        self.ok(self.c.post(f"/agent/actions/{result['action_id']}/undo"), 409)
+        self.assertEqual(self.sql("SELECT title, duration_minutes FROM calendar_item WHERE id = %s", item_id),
+                         [("Edited afterwards", 60)])
+
+    def test_series_edit_changes_end_date_and_can_resume(self):
+        from routers import calendar_recurrence
+
+        first = local_today() + timedelta(days=6)
+        end = first + timedelta(days=2)
+        series_id = self.sql("""INSERT INTO calendar_recurrence
+            (title, start_date, start_minute, duration_minutes, frequency, interval_count, weekdays)
+            VALUES ('Finite', %s, 480, 60, 'daily', 1, '{}') RETURNING id""", first)[0][0]
+        self.run_tool("edit_recurring_event", "Termina la serie Finite después de tres días",
+                      recurrence_id=series_id, end_date=end.isoformat(), effective_date=first.isoformat())
+        with self.db.cursor() as cur:
+            calendar_recurrence.materialize_day(cur, end)
+            calendar_recurrence.materialize_day(cur, end + timedelta(days=1))
+        self.db.commit()
+        self.assertTrue(self.sql("""SELECT 1 FROM calendar_recurrence_occurrence
+                                     WHERE recurrence_id = %s AND occurrence_date = %s""", series_id, end))
+        self.assertFalse(self.sql("""SELECT 1 FROM calendar_recurrence_occurrence
+                                      WHERE recurrence_id = %s AND occurrence_date = %s""",
+                                  series_id, end + timedelta(days=1)))
+        self.run_tool("edit_recurring_event", "Haz indefinida la serie Finite",
+                      recurrence_id=series_id, repeat_forever=True, effective_date=(end + timedelta(days=1)).isoformat())
+        with self.db.cursor() as cur:
+            calendar_recurrence.materialize_day(cur, end + timedelta(days=1))
+        self.db.commit()
+        self.assertTrue(self.sql("""SELECT 1 FROM calendar_recurrence_occurrence
+                                     WHERE recurrence_id = %s AND occurrence_date = %s""",
+                                 series_id, end + timedelta(days=1)))
 
     def test_deletion_request_never_creates_substitute_event(self):
         tomorrow = (local_today() + timedelta(days=1)).isoformat()

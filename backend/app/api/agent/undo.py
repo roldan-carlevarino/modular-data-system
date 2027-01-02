@@ -46,6 +46,9 @@ def undo_action(cur, action_id):
     elif kind == "calendar_delete":
         from agent.calendar_changes import undo_delete
         undo_delete(cur, undo)
+    elif kind == "calendar_recurrence_edit":
+        from agent.calendar_series import undo_edit
+        undo_edit(cur, undo)
     elif kind == "water_add":
         cur.execute("""SELECT 1 FROM water_log
                        WHERE id = %s AND date = %s AND event = 'agent' AND water_increment = %s""",
@@ -63,6 +66,10 @@ def undo_action(cur, action_id):
         from routers import calendar_recurrence
 
         calendar_recurrence.lock(cur)
+        cur.execute("SELECT 1 FROM calendar_recurrence_revision WHERE recurrence_id = %s LIMIT 1",
+                    (undo["recurrence_id"],))
+        if cur.fetchone():
+            raise Conflict("The recurring event has been edited; undo its edits first")
         cur.execute("""SELECT title, start_date, end_date, start_minute, duration_minutes,
                               frequency, interval_count, weekdays, active
                        FROM calendar_recurrence WHERE id = %s FOR UPDATE""", (undo["recurrence_id"],))

@@ -2,7 +2,7 @@
 import json
 import re
 import unicodedata
-from datetime import datetime
+from datetime import date, datetime
 
 from agent.brain.tooling import ToolError, ctx, log_brain_action
 from agent.db import jsonable
@@ -20,7 +20,7 @@ _DECISION = {
             "properties": {
                 "allowed": {"type": "boolean"},
                 "operation": {"type": "string", "enum": [
-                    "create_calendar_event", "create_recurring_event",
+                    "create_calendar_event", "create_recurring_event", "edit_recurring_event",
                     "reschedule_calendar_event", "delete_calendar_event", "stop_weekly_templates",
                 ]},
                 "owner_quote": {"type": "string"},
@@ -41,8 +41,11 @@ Refuse an operation not requested, contrary to the request, or requiring an unre
 For a one-time event with no specified duration, the normal 60-minute default is allowed.
 Weekly templates and newer recurrence series are different. Weekly template matches may be manually
 created: allow deleting them only if the owner requested all matching future events, not just events
-provably produced by a template. Never authorize deleting past events unless explicitly requested. If unsure, refuse and give a
-short question for the owner. Return exactly one calendar_intent_decision tool call. owner_quote must
+provably produced by a template. For a series edit, check the exact series, effective date and every
+changed field, including whether similar_series makes the target ambiguous. Do not infer authorization
+to change another similar series. If no effective date was specified, an edit may start today when
+neither affected occurrence has started, or tomorrow otherwise. Never authorize deleting past events unless explicitly requested.
+If unsure, refuse and give a short question for the owner. Return exactly one calendar_intent_decision tool call. owner_quote must
 be an exact substring of a current owner message, including the requested action and target where
 possible. For a short confirmation, quote the entire message."""
 
@@ -121,10 +124,12 @@ def _comparable(value):
 
 def execute_action(cur, tool, args):
     from agent.brain import write_tools
+    from agent.calendar_series import _version, apply_edit
 
     handlers = {
         "create_calendar_event": write_tools._apply_create_calendar_event,
         "create_recurring_event": write_tools._apply_create_recurring_event,
+        "edit_recurring_event": apply_edit,
         "reschedule_calendar_event": write_tools._apply_reschedule_calendar_event,
     }
     cur.execute("SAVEPOINT calendar_preview")
@@ -136,12 +141,20 @@ def execute_action(cur, tool, args):
         cur.execute("ROLLBACK TO SAVEPOINT calendar_preview")
         cur.execute("RELEASE SAVEPOINT calendar_preview")
     visible = {k: v for k, v in preview.items() if k not in ("action_id", "item_id", "recurrence_id")}
-    verification = _verify(tool, args, {"before": before, "preview": visible})
+    verification_before = before
+    if tool == "edit_recurring_event":
+        rows = before["occurrences"]
+        verification_before = {"series": before["series"],
+                               "version_at_effective_date": _version(before, date.fromisoformat(preview["effective_date"])),
+                               "occurrence_count": len(rows), "occurrence_sample": rows[:12],
+                               "occurrences_omitted": max(0, len(rows) - 12)}
+    verification = _verify(tool, args, {"before": verification_before, "preview": visible})
     result = handlers[tool](cur, **args)
     cur.execute("SELECT undo FROM agent_action WHERE id = %s", (result["action_id"],))
     after_before = cur.fetchone()["undo"].get("before")
     actual = {k: v for k, v in result.items() if k not in ("action_id", "item_id", "recurrence_id")}
-    if after_before != before or _comparable(actual) != _comparable(visible):
+    if (after_before != before or _comparable(actual) != _comparable(visible)
+            or (tool == "edit_recurring_event" and actual["similar_series"] != visible["similar_series"])):
         raise ToolError("calendar event or conflicts changed during verification; no change was made")
     _mark_verified(cur, result["action_id"], verification)
     return result

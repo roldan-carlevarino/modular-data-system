@@ -1,5 +1,5 @@
 """Persistent calendar series and idempotent on-demand occurrences."""
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 
 _LOCK = 7_400_009
@@ -31,6 +31,17 @@ def migrate(cur):
     """)
     cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS calendar_recurrence_occurrence_item_idx "
                 "ON calendar_recurrence_occurrence(item_id) WHERE item_id IS NOT NULL")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS calendar_recurrence_revision (
+            id SERIAL PRIMARY KEY,
+            recurrence_id INTEGER NOT NULL REFERENCES calendar_recurrence(id) ON DELETE CASCADE,
+            effective_date DATE NOT NULL,
+            data JSONB NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS calendar_recurrence_revision_lookup_idx "
+                "ON calendar_recurrence_revision(recurrence_id, effective_date DESC, id DESC)")
 
 
 def lock(cur):
@@ -58,11 +69,24 @@ def materialize_day(cur, day):
     """Create each occurrence at most once; a deleted occurrence remains deleted."""
     lock(cur)
     cur.execute("""
-        SELECT id, title, start_date, end_date, start_minute, duration_minutes, frequency, interval_count, weekdays
-        FROM calendar_recurrence WHERE active AND start_date <= %s AND (end_date IS NULL OR end_date >= %s)
-        ORDER BY id
+        SELECT r.id, r.title, r.start_date, r.end_date, r.start_minute, r.duration_minutes,
+               r.frequency, r.interval_count, r.weekdays, rev.data
+        FROM calendar_recurrence r
+        LEFT JOIN LATERAL (
+            SELECT data FROM calendar_recurrence_revision
+            WHERE recurrence_id = r.id AND effective_date <= %s
+            ORDER BY effective_date DESC, id DESC LIMIT 1
+        ) rev ON TRUE
+        WHERE r.active AND r.start_date <= %s
+        ORDER BY r.id
     """, (day, day))
-    for rid, title, start_date, end_date, start_minute, duration, freq, interval, weekdays in cur.fetchall():
+    for rid, title, start_date, end_date, start_minute, duration, freq, interval, weekdays, revision in cur.fetchall():
+        if revision is not None:
+            title = revision["title"]
+            end_date = date.fromisoformat(revision["end_date"]) if revision["end_date"] else None
+            start_minute = revision["start_minute"]
+            duration = revision["duration_minutes"]
+            freq, interval, weekdays = revision["frequency"], revision["interval_count"], revision["weekdays"]
         if not occurs_on(start_date, end_date, freq, interval, weekdays, day):
             continue
         cur.execute("""SELECT 1 FROM calendar_recurrence_occurrence

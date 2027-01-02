@@ -36,6 +36,11 @@ _CATALOGUE = {
     "schedule": ("read", r.t_schedule, "Calendar events and today's tasks for the next days.", {"days": I}, []),
     "calendar_templates": ("read", r.t_calendar_templates, "List weekly calendar templates, including inactive ones. "
                            "Monday=0; these are distinct from recurring series.", {}, []),
+    "calendar_series": ("read", r.t_calendar_series, "List recurring calendar series and their edits. "
+                        "current_edit replaces base fields today; latest_edit may instead be scheduled for later. "
+                        "These are distinct from weekly templates; inspect before editing a series. Filter by title "
+                        "with query, and use next_offset for further pages.", {"query": S,
+                        "include_inactive": {"type": "boolean"}, "offset": I}, []),
     "focus_stats": ("read", r.t_focus_stats, "Pomodoro focus hours per project and how many Intel blocks document "
                     "each one.", {"days": I}, []),
     "projects": ("read", r.t_projects, "Active projects with recent focus hours and linked Intel concepts.", {}, []),
@@ -106,6 +111,17 @@ _CATALOGUE = {
                                 "frequency": {"type": "string", "enum": ["daily", "weekly", "monthly", "yearly"]},
                                 "interval": I, "weekdays": IDS, "repeat_forever": {"type": "boolean"}, "end_date": S},
                                ["title", "start_date", "start", "duration_minutes", "frequency", "repeat_forever"]),
+    "edit_recurring_event": ("act", w.t_edit_recurring_event, "Edit a specific recurring calendar series, only as "
+                             "requested by the owner. First inspect calendar_series and identify the correct ID. "
+                             "Change only requested fields; use repeat_forever=true to remove an end date. "
+                             "The original start date remains the anchor for intervals and monthly/yearly dates. "
+                             "Weekly weekdays use Monday=0 to Sunday=6. Past events and individual exceptions are "
+                             "preserved. Report the effective date, preserved exceptions and any conflicts. "
+                             "Check similar_series for potentially duplicated series.",
+                             {"recurrence_id": I, "title": S, "start": S, "duration_minutes": I,
+                              "frequency": {"type": "string", "enum": ["daily", "weekly", "monthly", "yearly"]},
+                              "interval": I, "weekdays": IDS, "end_date": S, "repeat_forever": {"type": "boolean"},
+                              "effective_date": S}, ["recurrence_id"]),
     "reschedule_calendar_event": ("act", w.t_reschedule_calendar_event, "Move one existing event or one occurrence "
                                   "only after the owner explicitly requests that specific change in chat. "
                                   "Keep its duration; any overlaps are returned in conflicts.",
@@ -157,6 +173,7 @@ UI_TEXT = {
     "review_stats": ("Review stats", "Due cards, retention and your weakest concepts."),
     "schedule": ("Calendar & tasks", "Your upcoming events and today's tasks."),
     "calendar_templates": ("Weekly templates", "Read recurring weekly calendar templates."),
+    "calendar_series": ("Recurring series", "Read recurring calendar series and their latest edits."),
     "focus_stats": ("Focus time", "Pomodoro hours per project."),
     "projects": ("Projects", "Active projects, focus time and linked concepts."),
     "library": ("Library", "Papers and books you are reading or have read."),
@@ -180,6 +197,7 @@ UI_TEXT = {
     "log_water": ("Water intake", "Record an explicitly reported amount or completion of today's water goal."),
     "create_calendar_event": ("Calendar blocks", "Create requested events after an independent intent check."),
     "create_recurring_event": ("Recurring calendar events", "Create requested repeating events after an independent intent check."),
+    "edit_recurring_event": ("Edit recurring events", "Edit a requested calendar series after an independent intent check."),
     "reschedule_calendar_event": ("Reschedule events", "Move requested events after an independent intent check."),
     "delete_calendar_event": ("Delete events", "Delete a requested event after an independent intent check."),
     "stop_weekly_templates": ("Stop weekly templates", "Stop requested templates and remove matching future events."),

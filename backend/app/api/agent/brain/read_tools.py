@@ -121,12 +121,13 @@ def t_schedule(cur, days=3):
     calendar_recurrence.materialize_range(cur.connection.cursor(), start.date() - timedelta(days=1),
                                           (start + timedelta(days=days)).date())
     events = fetch_all(cur, """
-        SELECT ci.id, ci.title, ci.item_kind,
+        SELECT ci.id, ci.title, ci.item_kind, ro.recurrence_id,
                COALESCE(ci.start_time, cs.start_time + make_interval(mins => COALESCE(ci.start_minute, 0))) AS start,
                COALESCE(ci.duration_minutes, 60) AS minutes
         FROM calendar_item ci LEFT JOIN calendar_slot cs ON cs.id = ci.calendar_slot_id
+        LEFT JOIN calendar_recurrence_occurrence ro ON ro.item_id = ci.id
         WHERE COALESCE(ci.start_time, cs.start_time) >= %s AND COALESCE(ci.start_time, cs.start_time) < %s
-        ORDER BY 4 LIMIT 60
+        ORDER BY 5 LIMIT 60
     """, (start - timedelta(hours=2), start + timedelta(days=days)))
     tasks = fetch_all(cur, """
         SELECT t.name, o.completed, o.occurrence, o.date FROM task_occurrences o JOIN task t ON t.id = o.task_id
@@ -140,6 +141,36 @@ def t_calendar_templates(cur):
         SELECT id, day_of_week, start_hour, start_minute, duration_minutes, title, item_kind, active
         FROM calendar_weekly_template ORDER BY day_of_week, start_hour, start_minute, id
     """)
+
+
+def t_calendar_series(cur, query=None, include_inactive=False, offset=0):
+    if query is not None and not isinstance(query, str):
+        raise ToolError("query must be text")
+    if not isinstance(include_inactive, bool):
+        raise ToolError("include_inactive must be a boolean")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ToolError("offset must be a nonnegative integer")
+    rows = fetch_all(cur, """
+        SELECT r.id, r.title, r.start_date, r.end_date, r.start_minute, r.duration_minutes,
+               r.frequency, r.interval_count, r.weekdays, r.active,
+               current_rev.effective_date AS current_edit_date, current_rev.data AS current_edit,
+               rev.effective_date AS latest_edit_date, rev.data AS latest_edit
+        FROM calendar_recurrence r
+        LEFT JOIN LATERAL (
+            SELECT effective_date, data FROM calendar_recurrence_revision
+            WHERE recurrence_id = r.id AND effective_date <= %s
+            ORDER BY effective_date DESC, id DESC LIMIT 1
+        ) current_rev ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT effective_date, data FROM calendar_recurrence_revision
+            WHERE recurrence_id = r.id ORDER BY effective_date DESC, id DESC LIMIT 1
+        ) rev ON TRUE
+        WHERE (%s OR r.active) AND (%s::text IS NULL OR r.title ILIKE '%%' || %s || '%%'
+                                    OR current_rev.data->>'title' ILIKE '%%' || %s || '%%'
+                                    OR rev.data->>'title' ILIKE '%%' || %s || '%%')
+        ORDER BY r.id LIMIT 6 OFFSET %s
+    """, (local_today(), include_inactive, query, query, query, query, offset))
+    return {"series": rows[:5], "next_offset": offset + 5 if len(rows) > 5 else None}
 
 
 def t_focus_stats(cur, days=7):

@@ -45,7 +45,8 @@ class AgentDBTestCase(unittest.TestCase):
         cls._patch.start()
         conn = real_connect(url)
         cur = conn.cursor()
-        cur.execute("""DROP TABLE IF EXISTS calendar_recurrence_occurrence, calendar_recurrence, calendar_weekly_template,
+        cur.execute("""DROP TABLE IF EXISTS calendar_recurrence_revision, calendar_recurrence_occurrence,
+                       calendar_recurrence, calendar_weekly_template,
                        agent_llm_usage, agent_goal_snapshot, agent_goal, agent_profile, agent_proposal, agent_event, agent_message, agent_settings, agent_guidelines_history,
                        agent_session_step, agent_session, agent_memory, agent_task,
                        agent_reminder, agent_action, agent_finding, knowledge_block_revision, knowledge_card_gen,

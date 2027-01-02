@@ -49,11 +49,13 @@ loop — up to `AGENT_MAX_STEPS` (20) tool calls — until it calls `finish`:
 | `schedule` (calendar + tasks), `recurring_tasks`, `find_calendar_events`, `calendar_templates`, `calendar_series`, `focus_stats` (pomodoro per project), `projects` | `create_reminder` (max 5 open), `create_task`, `stop_recurring_tasks`, calendar actions |
 | `library` (search/status), `read_library_item` (summary, your notes, highlights) | `link_concept_project` (metadata only) |
 | `search_sources` (Knowledge Engine chunks, to ground what it writes) | `remember` / `forget` (its long-term memory, max 40 entries) |
-| `welfare_today`, `health` (gym, water, weight, sleep/stress, menu) | `log_water`, `reply` (chat) |
+| `welfare_today`, `health` (gym, water, weight, sleep/stress, menu), `gym_exercises`, `gym_history` | `log_water`, `log_gym_sets`, `reply` (chat) |
 | `math_stats` (trend + weakest operations), `careers` (applications, deadlines, top opportunities + gaps, skills), `news` (RSS) | |
 
 Module reads degrade gracefully: if a module's tables don't exist in a deployment, the tool returns
 `unavailable` instead of failing the session.
+Gym-specific tools report database errors explicitly. Gym sets use the existing gym log and cannot
+overwrite an existing set number; undo refuses if a recorded set has since been changed.
 There is no separate per-session write limit or daily brain-action limit. `AGENT_MAX_STEPS` still limits
 tool calls per session, and the daily AI spending limit remains in effect. The former
 `AGENT_MAX_WRITES_PER_SESSION` and `AGENT_MAX_ACTIONS_PER_DAY` environment variables are no longer used.

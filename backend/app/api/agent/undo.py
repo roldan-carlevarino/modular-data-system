@@ -84,6 +84,9 @@ def undo_action(cur, action_id):
         cur.execute("UPDATE water_day SET water = water - %s WHERE date = %s", (undo["amount_ml"], undo["date"]))
         cur.execute("""INSERT INTO water_log (event, date, water_increment)
                        VALUES ('agent_undo', %s, %s)""", (undo["date"], -undo["amount_ml"]))
+    elif kind == "gym_sets_create":
+        from agent.gym import undo_sets
+        undo_sets(cur, undo)
     elif kind == "calendar_recurrence_create":
         _undo_recurrence_create(cur, undo)
     elif kind == "calendar_move":

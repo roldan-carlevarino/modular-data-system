@@ -8,6 +8,7 @@ Categories drive limits and the settings UI:
 """
 from agent.brain import read_tools as r
 from agent.brain import write_tools as w
+from agent import gym
 from agent import review_cards as review
 
 S, I, N = {"type": "string"}, {"type": "integer"}, {"type": "number"}
@@ -76,6 +77,14 @@ _CATALOGUE = {
                       "mental, study, memory).", {}, []),
     "health": ("read", r.t_health, "Recent health data: gym sessions, water, weight, sleep/stress journal and "
                "today's menu.", {"days": I}, []),
+    "gym_exercises": ("read", gym.catalog, "Find the owner's gym routines and available exercises, including their "
+                      "routine_exercise_id. Search by exercise or routine name; if a search misses, try another "
+                      "term or list all pages. Distinguish duplicate names in different routines; ask if unclear.",
+                      {"query": S, "routine_id": I, "limit": I, "offset": I}, []),
+    "gym_history": ("read", gym.history, "Read recorded gym sessions, exercises and individual sets. Defaults to "
+                    "the last 30 days; use date YYYY-MM-DD for a specific day. Follow next_offset for more pages. "
+                    "Inspect the target date and exercise before logging to avoid duplicating sets.",
+                    {"date": S, "routine_exercise_id": I, "limit": I, "offset": I}, []),
     "math_stats": ("read", r.t_math_stats, "Mental-math trainer: recent sessions and weakest operations.", {}, []),
     "careers": ("read", r.t_careers, "Job search: active applications (status, deadlines), best unreviewed "
                 "opportunities by fit (with skill gaps) and the owner's skills.", {}, []),
@@ -137,6 +146,17 @@ _CATALOGUE = {
                   "Use amount with the explicit quantity in ml, or goal when the owner says they reached the "
                   "daily goal; goal adds only the amount still missing. Never guess a quantity.",
                   {"mode": {"type": "string", "enum": ["amount", "goal"]}, "amount_ml": I}, ["mode"]),
+    "log_gym_sets": ("act", gym.log_sets, "Record exercises the owner says they performed, in the existing gym log. "
+                     "First inspect gym_exercises and gym_history for the date; choose the correct exercise ID, "
+                     "ask if ambiguous, and do not invent sets, reps, weight, or dates. Each set needs a unique "
+                     "set_number and reported reps or weight; weight is in kg, omit unknown fields. Uses the latest "
+                     "session on that date or creates one from the exercise's routine. Existing set numbers are "
+                     "never overwritten; for additional sets continue numbering after those already logged. "
+                     "Only confirm after success.",
+                     {"routine_exercise_id": I, "date": S,
+                      "sets": {"type": "array", "items": {"type": "object",
+                          "properties": {"set_number": I, "weight": N, "reps": I, "rir": I, "notes": S},
+                          "required": ["set_number"]}}}, ["routine_exercise_id", "sets"]),
     "create_calendar_event": ("act", w.t_create_calendar_event, "Create a one-time event only if the owner requested it. Overlaps are allowed and "
                               "returned in conflicts; tell the owner about them and suggest adjustments. "
                               "conflict_count and conflicts_omitted indicate when not all are listed.",
@@ -247,6 +267,8 @@ UI_TEXT = {
     "search_sources": ("Source documents", "Search ingested papers and PDFs to ground what it writes."),
     "welfare_today": ("Welfare Index", "Today's wellbeing score and its components."),
     "health": ("Health data", "Gym, water, weight, sleep and stress journal, menu."),
+    "gym_exercises": ("Gym exercises", "Find available routines and their exercises."),
+    "gym_history": ("Gym history", "Inspect logged workouts, exercises and sets."),
     "math_stats": ("Math trainer", "Mental-math sessions and weakest operations."),
     "careers": ("Careers", "Applications, deadlines and matching opportunities."),
     "news": ("News", "Top articles from your RSS feeds."),
@@ -267,6 +289,7 @@ UI_TEXT = {
     "regenerate_review_cards": ("Regenerate review cards", "Request card regeneration for an Intel note."),
     "update_review_settings": ("Change review settings", "Change requested spaced-repetition settings."),
     "log_water": ("Water intake", "Record an explicitly reported amount or completion of today's water goal."),
+    "log_gym_sets": ("Gym sets", "Record reported exercise sets in the gym log."),
     "create_calendar_event": ("Calendar blocks", "Create requested events after an independent intent check."),
     "create_recurring_event": ("Recurring calendar events", "Create requested repeating events after an independent intent check."),
     "edit_recurring_event": ("Edit recurring events", "Edit a requested calendar series after an independent intent check."),

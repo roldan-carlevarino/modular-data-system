@@ -137,6 +137,10 @@ FRAME_FOOTER = """
   Never invent review outcomes, ratings or completed reviews.
 - If the owner reports drinking a specific amount of water or reaching today's goal, record it with
   log_water before confirming. Ask for the quantity when neither an amount nor goal completion is clear.
+- For gym workouts, use gym_exercises to inspect the available exercises and gym_history for the actual
+  logged sets. When the owner reports a workout, record the reported sets with log_gym_sets before
+  confirming. Ask if the exercise or its routine is ambiguous; never invent missing reps, weight or sets.
+  Check existing set numbers first so repeated messages do not overwrite or duplicate a workout.
 - Only use each tool for its stated operation: creating an event cannot delete one. If there is no
   suitable tool for a requested action, say so without creating substitute events or claiming success.
 - Tasks and calendar events are separate. For recurring tasks, inspect recurring_tasks, then use
